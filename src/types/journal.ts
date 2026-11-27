@@ -1,6 +1,29 @@
-export type TimeframeId = 'Monthly' | 'Weekly' | 'Daily' | '4H' | '1H' | '15M' | '5M' | '1M';
+export type CoreTimeframeId = 'Monthly' | 'Weekly' | 'Daily' | '4H' | '1H' | '15M' | '5M' | '1M';
 
-export const TIMEFRAME_ORDER: TimeframeId[] = [
+export type ExtendedTimeframeId =
+  | '1Y'
+  | '6MO'
+  | '3MO'
+  | '2W'
+  | '3D'
+  | '12H'
+  | '8H'
+  | '6H'
+  | '3H'
+  | '2H'
+  | '45MIN'
+  | '30MIN'
+  | '10MIN'
+  | '3MIN'
+  | '2MIN';
+
+export type TimeframeId = CoreTimeframeId | ExtendedTimeframeId;
+
+/**
+ * Legacy 8 default active & visible timeframes in canonical top-down order.
+ * Strict backward compatibility invariant: '1M' ALWAYS means 1 Minute.
+ */
+export const TIMEFRAME_ORDER: CoreTimeframeId[] = [
   'Monthly',
   'Weekly',
   'Daily',
@@ -10,6 +33,309 @@ export const TIMEFRAME_ORDER: TimeframeId[] = [
   '5M',
   '1M',
 ];
+
+export const EXTENDED_TIMEFRAME_ORDER: ExtendedTimeframeId[] = [
+  '1Y',
+  '6MO',
+  '3MO',
+  '2W',
+  '3D',
+  '12H',
+  '8H',
+  '6H',
+  '3H',
+  '2H',
+  '45MIN',
+  '30MIN',
+  '10MIN',
+  '3MIN',
+  '2MIN',
+];
+
+/**
+ * Canonical top-down ordering across all 23 supported timeframes (core 8 + 15 optional extended).
+ */
+export const ALL_TIMEFRAME_ORDER: TimeframeId[] = [
+  '1Y',
+  '6MO',
+  '3MO',
+  'Monthly',
+  '2W',
+  'Weekly',
+  '3D',
+  'Daily',
+  '12H',
+  '8H',
+  '6H',
+  '4H',
+  '3H',
+  '2H',
+  '1H',
+  '45MIN',
+  '30MIN',
+  '15M',
+  '10MIN',
+  '5M',
+  '3MIN',
+  '2MIN',
+  '1M',
+];
+
+export interface TimeframeRegistryEntry {
+  id: TimeframeId;
+  shortLabel: string;
+  longLabel: string;
+  group: 'higher' | 'intraday';
+  isDefaultVisible: boolean;
+  isDefaultAlignment: boolean;
+  allowPersonalBias: boolean;
+}
+
+export const TIMEFRAME_REGISTRY: Record<TimeframeId, TimeframeRegistryEntry> = {
+  '1Y': {
+    id: '1Y',
+    shortLabel: '1Y',
+    longLabel: '1 year',
+    group: 'higher',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '6MO': {
+    id: '6MO',
+    shortLabel: '6MO',
+    longLabel: '6 months',
+    group: 'higher',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '3MO': {
+    id: '3MO',
+    shortLabel: '3MO',
+    longLabel: '3 months',
+    group: 'higher',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  Monthly: {
+    id: 'Monthly',
+    shortLabel: 'Monthly',
+    longLabel: 'Monthly (1 month)',
+    group: 'higher',
+    isDefaultVisible: true,
+    isDefaultAlignment: true,
+    allowPersonalBias: true,
+  },
+  '2W': {
+    id: '2W',
+    shortLabel: '2W',
+    longLabel: '2 weeks',
+    group: 'higher',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  Weekly: {
+    id: 'Weekly',
+    shortLabel: 'Weekly',
+    longLabel: 'Weekly',
+    group: 'higher',
+    isDefaultVisible: true,
+    isDefaultAlignment: true,
+    allowPersonalBias: true,
+  },
+  '3D': {
+    id: '3D',
+    shortLabel: '3D',
+    longLabel: '3 days',
+    group: 'higher',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  Daily: {
+    id: 'Daily',
+    shortLabel: 'Daily',
+    longLabel: 'Daily',
+    group: 'higher',
+    isDefaultVisible: true,
+    isDefaultAlignment: true,
+    allowPersonalBias: true,
+  },
+  '12H': {
+    id: '12H',
+    shortLabel: '12H',
+    longLabel: '12 hours',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '8H': {
+    id: '8H',
+    shortLabel: '8H',
+    longLabel: '8 hours',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '6H': {
+    id: '6H',
+    shortLabel: '6H',
+    longLabel: '6 hours',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '4H': {
+    id: '4H',
+    shortLabel: '4H',
+    longLabel: '4 hours',
+    group: 'intraday',
+    isDefaultVisible: true,
+    isDefaultAlignment: true,
+    allowPersonalBias: false,
+  },
+  '3H': {
+    id: '3H',
+    shortLabel: '3H',
+    longLabel: '3 hours',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '2H': {
+    id: '2H',
+    shortLabel: '2H',
+    longLabel: '2 hours',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '1H': {
+    id: '1H',
+    shortLabel: '1H',
+    longLabel: '1 hour',
+    group: 'intraday',
+    isDefaultVisible: true,
+    isDefaultAlignment: true,
+    allowPersonalBias: false,
+  },
+  '45MIN': {
+    id: '45MIN',
+    shortLabel: '45MIN',
+    longLabel: '45 minutes',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '30MIN': {
+    id: '30MIN',
+    shortLabel: '30MIN',
+    longLabel: '30 minutes',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '15M': {
+    id: '15M',
+    shortLabel: '15M',
+    longLabel: '15 minutes',
+    group: 'intraday',
+    isDefaultVisible: true,
+    isDefaultAlignment: true,
+    allowPersonalBias: false,
+  },
+  '10MIN': {
+    id: '10MIN',
+    shortLabel: '10MIN',
+    longLabel: '10 minutes',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '5M': {
+    id: '5M',
+    shortLabel: '5M',
+    longLabel: '5 minutes',
+    group: 'intraday',
+    isDefaultVisible: true,
+    isDefaultAlignment: true,
+    allowPersonalBias: false,
+  },
+  '3MIN': {
+    id: '3MIN',
+    shortLabel: '3MIN',
+    longLabel: '3 minutes',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '2MIN': {
+    id: '2MIN',
+    shortLabel: '2MIN',
+    longLabel: '2 minutes',
+    group: 'intraday',
+    isDefaultVisible: false,
+    isDefaultAlignment: false,
+    allowPersonalBias: false,
+  },
+  '1M': {
+    id: '1M',
+    shortLabel: '1M',
+    longLabel: '1 min',
+    group: 'intraday',
+    isDefaultVisible: true,
+    isDefaultAlignment: true,
+    allowPersonalBias: false,
+  },
+};
+
+export function isValidTimeframeId(value: string | undefined | null): value is TimeframeId {
+  return Boolean(value && Object.prototype.hasOwnProperty.call(TIMEFRAME_REGISTRY, value));
+}
+
+export function getTimeframeDisplayLabel(tf: TimeframeId | string): string {
+  if (!tf) return '';
+  if (tf === '1M') return '1M (1 min)';
+  const entry = (TIMEFRAME_REGISTRY as Record<string, TimeframeRegistryEntry>)[tf];
+  if (!entry) return String(tf);
+  if (!entry.isDefaultVisible) {
+    return `${entry.shortLabel} (${entry.longLabel})`;
+  }
+  return entry.shortLabel;
+}
+
+export function getTimeframeLongLabel(tf: TimeframeId | string): string {
+  const entry = (TIMEFRAME_REGISTRY as Record<string, TimeframeRegistryEntry>)[tf];
+  return entry ? entry.longLabel : String(tf);
+}
+
+export function createDefaultTimeframeVisibilityMap(defaultForExtended = false): Record<TimeframeId, boolean> {
+  const map = {} as Record<TimeframeId, boolean>;
+  for (const tf of ALL_TIMEFRAME_ORDER) {
+    map[tf] = TIMEFRAME_REGISTRY[tf].isDefaultVisible ? true : defaultForExtended;
+  }
+  return map;
+}
+
+export function createDefaultAlignmentTimeframesMap(): Record<TimeframeId, boolean> {
+  const map = {} as Record<TimeframeId, boolean>;
+  for (const tf of ALL_TIMEFRAME_ORDER) {
+    map[tf] = TIMEFRAME_REGISTRY[tf].isDefaultAlignment;
+  }
+  return map;
+}
 
 export type OverallBias = 'Bullish' | 'Neutral' | 'Bearish' | 'Not sure' | '';
 
@@ -59,6 +385,8 @@ export interface FractalStructure {
   direction: FractalDirection;
   confirmation?: StructureConfirmation;
   fractalBosAt: string;
+  swingRelation?: 'pullback' | 'main_trend' | '';
+  interpretation?: string;
   history?: StructureEvent[];
 }
 
@@ -161,6 +489,7 @@ export interface DeepLevelEntry {
 export interface TimeframeData {
   timeframe: TimeframeId;
   overallBias: OverallBias;
+  biasMode?: 'auto' | 'manual';
   biasSpecific: string;
   personalBiasNotes?: string; // Optional user personal bias narrative (Monthly, Weekly, Daily only)
   priceLocation?: PriceLocationData;
@@ -468,9 +797,26 @@ export function createStrategySnapshot(strategy: TradingStrategy): StrategySnaps
   };
 }
 
+export type ScenarioGrade = 'A++' | 'A+' | 'A' | 'B+' | 'B' | 'C+' | 'C' | '';
+export const SCENARIO_GRADE_OPTIONS: ReadonlyArray<Exclude<ScenarioGrade, ''>> = [
+  'A++',
+  'A+',
+  'A',
+  'B+',
+  'B',
+  'C+',
+  'C',
+];
+
+export type ScenarioValidity = 'Not reviewed' | 'Valid' | 'Invalid';
+export type ScenarioExecution = 'Waiting' | 'Taken' | 'Missed';
+
 export interface PlannedScenario {
   id: string; // stable UUID or unique id (e.g. scn_...)
   label: string; // "Scenario 1", "Scenario 2", etc.
+  grade?: ScenarioGrade;
+  validity?: ScenarioValidity;
+  executionStatus?: ScenarioExecution;
   strategy: string; // Strategy Used (display name or free-text custom strategy)
   strategyId?: string; // Optional linked TradingStrategy ID
   strategySnapshot?: StrategySnapshot; // Immutable snapshot captured when selected
@@ -484,6 +830,40 @@ export interface PlannedScenario {
   status?: 'Active' | 'Invalid'; // Scenario operational status
   createdAt: number;
   updatedAt: number;
+}
+
+export function normalizeScenarioMeta(
+  scenario: Partial<PlannedScenario> | null | undefined,
+  linkedTradesCount = 0
+): {
+  grade: ScenarioGrade;
+  validity: ScenarioValidity;
+  executionStatus: ScenarioExecution;
+} {
+  const validGrades = new Set<string>(SCENARIO_GRADE_OPTIONS);
+  const rawGrade = typeof scenario?.grade === 'string' ? scenario.grade.trim() : '';
+  const grade: ScenarioGrade = validGrades.has(rawGrade) ? (rawGrade as ScenarioGrade) : '';
+
+  let validity: ScenarioValidity = 'Not reviewed';
+  if (scenario?.validity === 'Valid' || scenario?.validity === 'Invalid' || scenario?.validity === 'Not reviewed') {
+    validity = scenario.validity;
+  } else if (scenario?.isInvalid === true || scenario?.status === 'Invalid') {
+    validity = 'Invalid';
+  }
+
+  let executionStatus: ScenarioExecution = 'Waiting';
+  if (
+    scenario?.executionStatus === 'Taken' ||
+    scenario?.executionStatus === 'Missed' ||
+    scenario?.executionStatus === 'Waiting'
+  ) {
+    executionStatus = scenario.executionStatus;
+  }
+  if (linkedTradesCount > 0 && executionStatus === 'Waiting') {
+    executionStatus = 'Taken';
+  }
+
+  return { grade, validity, executionStatus };
 }
 
 export type TradeOutcome = 'Win' | 'Loss' | 'Break-even' | 'Open' | '';
@@ -520,6 +900,8 @@ export interface RecordedTrade {
   plannedRRRatio?: string;
   setupValidity?: SetupValidity;
   outcome?: TradeOutcome;
+  realizedPnl?: string;
+  pnlCurrency?: string;
   rulesFollowed?: boolean;
   notes?: string;
   images?: ImageAttachment[]; // Attached execution, entry, exit charts
@@ -605,20 +987,20 @@ export const DEFAULT_DEEP_FIELDS_VISIBILITY: TimeframeDeepFieldsVisibility = {
 };
 
 export function createDefaultPerTimeframeFields(): Record<TimeframeId, TimeframeDeepFieldsVisibility> {
-  return {
-    Monthly: { ...DEFAULT_DEEP_FIELDS_VISIBILITY },
-    Weekly: { ...DEFAULT_DEEP_FIELDS_VISIBILITY },
-    Daily: { ...DEFAULT_DEEP_FIELDS_VISIBILITY },
-    '4H': { ...DEFAULT_DEEP_FIELDS_VISIBILITY },
-    '1H': { ...DEFAULT_DEEP_FIELDS_VISIBILITY },
-    '15M': { ...DEFAULT_DEEP_FIELDS_VISIBILITY },
-    '5M': { ...DEFAULT_DEEP_FIELDS_VISIBILITY },
-    '1M': { ...DEFAULT_DEEP_FIELDS_VISIBILITY },
-  };
+  const map = {} as Record<TimeframeId, TimeframeDeepFieldsVisibility>;
+  for (const tf of ALL_TIMEFRAME_ORDER) {
+    map[tf] = { ...DEFAULT_DEEP_FIELDS_VISIBILITY };
+  }
+  return map;
 }
 
+export type TimeframeVisibilityMap = Record<CoreTimeframeId, boolean> &
+  Partial<Record<ExtendedTimeframeId, boolean>>;
+
 export interface WorkspaceVisibilityConfig {
-  timeframes: Record<TimeframeId, boolean>;
+  timeframes: TimeframeVisibilityMap;
+  /** Separate alignment scope toggles; defaults strictly to the 8 canonical core timeframes */
+  alignmentTimeframes?: Partial<Record<TimeframeId, boolean>>;
   deepSections?: {
     overallInterpretation: boolean;
     personalBiasNotes?: boolean;
@@ -643,29 +1025,22 @@ export interface WorkspaceVisibilityConfig {
     structureTrackingControls?: boolean;
     structureHistory?: boolean;
   };
-  perTimeframeFields?: Record<TimeframeId, TimeframeDeepFieldsVisibility>;
+  perTimeframeFields?: Partial<Record<TimeframeId, TimeframeDeepFieldsVisibility>>;
   otherSections: {
     metadataAndTimestamps?: boolean;
     majorLiquidityChecklist: boolean;
     majorLiquidityWatchlist: boolean;
     supplyDemandManager: boolean;
     openingCandle?: boolean;
+    retailStrategy?: boolean;
     overallNotes: boolean;
     plannedScenarios: boolean;
   };
 }
 
 export const DEFAULT_VISIBILITY_CONFIG: WorkspaceVisibilityConfig = {
-  timeframes: {
-    Monthly: true,
-    Weekly: true,
-    Daily: true,
-    '4H': true,
-    '1H': true,
-    '15M': true,
-    '5M': true,
-    '1M': true,
-  },
+  timeframes: createDefaultTimeframeVisibilityMap(false),
+  alignmentTimeframes: createDefaultAlignmentTimeframesMap(),
   deepSections: {
     overallInterpretation: true,
     personalBiasNotes: true,
@@ -691,10 +1066,39 @@ export const DEFAULT_VISIBILITY_CONFIG: WorkspaceVisibilityConfig = {
     majorLiquidityWatchlist: true,
     supplyDemandManager: true,
     openingCandle: true,
+    retailStrategy: true,
     overallNotes: true,
     plannedScenarios: true,
   },
 };
+
+export function getEnabledEditorTimeframes(visibility?: Partial<WorkspaceVisibilityConfig> | null): TimeframeId[] {
+  const tfMap = visibility?.timeframes;
+  if (!tfMap) {
+    return [...TIMEFRAME_ORDER];
+  }
+  return ALL_TIMEFRAME_ORDER.filter((tf) => {
+    const val = (tfMap as Record<string, boolean | undefined>)[tf];
+    if (val === undefined) {
+      return TIMEFRAME_REGISTRY[tf].isDefaultVisible;
+    }
+    return Boolean(val);
+  });
+}
+
+export function getAlignmentTimeframes(visibility?: Partial<WorkspaceVisibilityConfig> | null): TimeframeId[] {
+  const alignMap = visibility?.alignmentTimeframes;
+  if (!alignMap) {
+    return [...TIMEFRAME_ORDER];
+  }
+  return ALL_TIMEFRAME_ORDER.filter((tf) => {
+    const val = (alignMap as Record<string, boolean | undefined>)[tf];
+    if (val === undefined) {
+      return TIMEFRAME_REGISTRY[tf].isDefaultAlignment;
+    }
+    return Boolean(val);
+  });
+}
 
 export interface JournalVisibilityConfig {
   myJournal: boolean; // My Journal / personal notes
@@ -750,6 +1154,7 @@ export function normalizeJournalVisibilityConfig(
 }
 
 export interface PerformanceVisibilityConfig {
+  dailyDiscipline?: boolean; // Daily Discipline process goal card
   totalsSummary: boolean; // Analysis and trade totals
   activeDays: boolean; // Active-day statistics
   disciplineStats?: boolean; // Rule-compliance statistics
@@ -766,6 +1171,7 @@ export interface PerformanceVisibilityConfig {
 }
 
 export const DEFAULT_PERFORMANCE_VISIBILITY_CONFIG: PerformanceVisibilityConfig = {
+  dailyDiscipline: true,
   totalsSummary: true,
   activeDays: true,
   disciplineStats: true,
@@ -793,6 +1199,7 @@ export function normalizePerformanceVisibilityConfig(
     : Boolean(raw?.outcomeDistribution ?? raw?.outcomeStats ?? true);
 
   return {
+    dailyDiscipline: raw?.dailyDiscipline !== false,
     totalsSummary: raw?.totalsSummary !== false,
     activeDays: raw?.activeDays !== false,
     disciplineStats: disciplineVal,
@@ -810,17 +1217,28 @@ export function normalizePerformanceVisibilityConfig(
 }
 
 export interface NormalizedWorkspaceVisibilityConfig extends WorkspaceVisibilityConfig {
+  timeframes: Record<TimeframeId, boolean>;
+  alignmentTimeframes: Record<TimeframeId, boolean>;
   perTimeframeFields: Record<TimeframeId, TimeframeDeepFieldsVisibility>;
 }
 
 export function normalizeWorkspaceVisibilityConfig(
   raw?: Partial<WorkspaceVisibilityConfig> | null
 ): NormalizedWorkspaceVisibilityConfig {
-  const timeframes = { ...DEFAULT_VISIBILITY_CONFIG.timeframes };
+  const timeframes = createDefaultTimeframeVisibilityMap(false);
   if (raw?.timeframes) {
-    for (const tf of TIMEFRAME_ORDER) {
-      if (raw.timeframes[tf] !== undefined) {
-        timeframes[tf] = Boolean(raw.timeframes[tf]);
+    for (const tf of ALL_TIMEFRAME_ORDER) {
+      if ((raw.timeframes as Record<string, boolean | undefined>)[tf] !== undefined) {
+        timeframes[tf] = Boolean((raw.timeframes as Record<string, boolean | undefined>)[tf]);
+      }
+    }
+  }
+
+  const alignmentTimeframes = createDefaultAlignmentTimeframesMap();
+  if (raw?.alignmentTimeframes) {
+    for (const tf of ALL_TIMEFRAME_ORDER) {
+      if ((raw.alignmentTimeframes as Record<string, boolean | undefined>)[tf] !== undefined) {
+        alignmentTimeframes[tf] = Boolean((raw.alignmentTimeframes as Record<string, boolean | undefined>)[tf]);
       }
     }
   }
@@ -828,7 +1246,7 @@ export function normalizeWorkspaceVisibilityConfig(
   const legacyDeep = raw?.deepSections || DEFAULT_VISIBILITY_CONFIG.deepSections!;
   const perTimeframeFields: Record<TimeframeId, TimeframeDeepFieldsVisibility> = createDefaultPerTimeframeFields();
 
-  for (const tf of TIMEFRAME_ORDER) {
+  for (const tf of ALL_TIMEFRAME_ORDER) {
     const existing = raw?.perTimeframeFields?.[tf];
     perTimeframeFields[tf] = {
       overallInterpretation: existing?.overallInterpretation !== undefined
@@ -904,16 +1322,98 @@ export function normalizeWorkspaceVisibilityConfig(
     majorLiquidityWatchlist: raw?.otherSections?.majorLiquidityWatchlist !== false,
     supplyDemandManager: raw?.otherSections?.supplyDemandManager !== false,
     openingCandle: raw?.otherSections?.openingCandle !== false,
+    retailStrategy: raw?.otherSections?.retailStrategy !== false,
     overallNotes: raw?.otherSections?.overallNotes !== false,
     plannedScenarios: raw?.otherSections?.plannedScenarios !== false,
   };
 
   return {
     timeframes,
+    alignmentTimeframes,
     deepSections: legacyDeep,
     perTimeframeFields,
     otherSections,
   };
+}
+
+export type RetailStrategyEntryType = 'chart_pattern' | 'indicator';
+
+export const CHART_PATTERN_PRESETS = [
+  'Double top',
+  'Double bottom',
+  'Head and shoulders',
+  'Inverse head and shoulders',
+  'Ascending triangle',
+  'Descending triangle',
+  'Symmetrical triangle',
+  'Rising wedge',
+  'Falling wedge',
+  'Bullish flag',
+  'Bearish flag',
+  'Pennant',
+  'Rectangle / range',
+  'Channel',
+  'Cup and handle',
+  'Custom',
+] as const;
+
+export const RETAIL_INDICATOR_PRESETS = [
+  'Moving Average / EMA / SMA',
+  'RSI',
+  'MACD',
+  'Bollinger Bands',
+  'Stochastic',
+  'ATR',
+  'ADX',
+  'VWAP',
+  'Volume',
+  'Custom',
+] as const;
+
+export interface RetailStrategyEntry {
+  id: string;
+  type: RetailStrategyEntryType;
+  timeframe: TimeframeId;
+  instrument: string;
+  title: string;
+  presetKey?: string;
+  interpretation: 'Bullish' | 'Bearish' | 'Neutral' | '';
+  observationStatus?: string;
+  notes: string;
+  chartImageId?: string;
+  relatedScenarioId?: string;
+  strategyId?: string;
+  strategySnapshot?: StrategySnapshot;
+  isSaved?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  // Chart pattern optional details (user-recorded or 'Not recorded')
+  necklineOrTrigger?: string;
+  keyZoneOrBoundary?: string;
+  breakoutStatus?: string;
+  volumeOrConfirmation?: string;
+  targetOrInvalidationNotes?: string;
+  // Indicator optional details (strictly user-recorded, never auto-computed without price data)
+  configuration?: string;
+  recordedValue?: string;
+  signalOrCondition?: string;
+  observationTimestamp?: string;
+}
+
+export type AnalysisTimeframesMap = Record<CoreTimeframeId, TimeframeData> &
+  Partial<Record<ExtendedTimeframeId, TimeframeData>>;
+
+export interface StructureFocusConfig {
+  referenceHtf: TimeframeId;
+  confirmationLtf: TimeframeId | '';
+  entryTf?: TimeframeId | '';
+  extraFocusTimeframes: TimeframeId[];
+  linkedScenarioId?: string;
+  areaCheckedManually?: boolean;
+  areaCheckedAt?: number;
+  areaCheckedLabel?: string;
+  areaEvidenceKey?: string;
+  areaInvalidated?: boolean;
 }
 
 export interface AnalysisData {
@@ -926,15 +1426,17 @@ export interface AnalysisData {
   timezone: string;
   session: TradingSession;
   analysisTiming: AnalysisTiming;
-  timeframes: Record<TimeframeId, TimeframeData>;
+  timeframes: AnalysisTimeframesMap;
   crossedLiquidity: MajorLiquidityItem[];
   majorLiquidityWatchlist?: string; // Phase 7: Major Liquidity Watchlist
   supplyDemandLevels: SupplyDemandLevel[];
   openingCandles?: OpeningCandleEntry[]; // Phase 4: Opening Candle Levels
+  retailStrategies?: RetailStrategyEntry[]; // Optional Retail Strategy observations (chart patterns & indicators)
   scenarios?: PlannedScenario[];
   trades?: RecordedTrade[];
   overallNotes: string;
   visibilityConfig?: WorkspaceVisibilityConfig;
+  focusConfig?: StructureFocusConfig;
   createdAt: number;
   updatedAt: number;
   isModified?: boolean;
@@ -958,7 +1460,7 @@ export interface SavedTemplate {
   createdAt: number;
   updatedAt: number;
   data: Omit<AnalysisData, 'id' | 'createdAt' | 'updatedAt' | 'date' | 'time' | 'trades'>;
-  imageMap?: Record<TimeframeId, string>; // base64 or IDB image reference
+  imageMap?: Partial<Record<TimeframeId, string>> & Record<string, string>; // base64 or IDB image reference
 }
 
 export interface ImageAttachment {
@@ -976,7 +1478,7 @@ export interface ReportVisibilityConfig {
     majorLiquidityChecklist: boolean;
     majorLiquidityWatchlist: boolean;
   };
-  timeframes: Record<TimeframeId, boolean>;
+  timeframes: TimeframeVisibilityMap;
   timeframeFields?: {
     overallInterpretation: boolean;
     personalBiasNotes?: boolean;
@@ -1003,9 +1505,10 @@ export interface ReportVisibilityConfig {
     structureTrackingControls?: boolean;
     structureHistory?: boolean;
   };
-  perTimeframeFields?: Record<TimeframeId, TimeframeDeepFieldsVisibility>;
+  perTimeframeFields?: Partial<Record<TimeframeId, TimeframeDeepFieldsVisibility>>;
   notesAndLevels: {
     openingCandleLevels: boolean;
+    retailStrategy?: boolean;
     generalSupplyDemand: boolean;
     overallNotes: boolean;
     matchingValues: boolean;
@@ -1025,16 +1528,7 @@ export const DEFAULT_REPORT_VISIBILITY: ReportVisibilityConfig = {
     majorLiquidityChecklist: true,
     majorLiquidityWatchlist: true,
   },
-  timeframes: {
-    Monthly: true,
-    Weekly: true,
-    Daily: true,
-    '4H': true,
-    '1H': true,
-    '15M': true,
-    '5M': true,
-    '1M': true,
-  },
+  timeframes: createDefaultTimeframeVisibilityMap(true),
   timeframeFields: {
     overallInterpretation: true,
     personalBiasNotes: true,
@@ -1057,6 +1551,7 @@ export const DEFAULT_REPORT_VISIBILITY: ReportVisibilityConfig = {
   perTimeframeFields: createDefaultPerTimeframeFields(),
   notesAndLevels: {
     openingCandleLevels: true,
+    retailStrategy: true,
     generalSupplyDemand: true,
     overallNotes: true,
     matchingValues: true,
@@ -1070,17 +1565,18 @@ export const DEFAULT_REPORT_VISIBILITY: ReportVisibilityConfig = {
 };
 
 export interface NormalizedReportVisibilityConfig extends ReportVisibilityConfig {
+  timeframes: Record<TimeframeId, boolean>;
   perTimeframeFields: Record<TimeframeId, TimeframeDeepFieldsVisibility>;
 }
 
 export function normalizeReportVisibilityConfig(
   raw?: Partial<ReportVisibilityConfig> | null
 ): NormalizedReportVisibilityConfig {
-  const timeframes = { ...DEFAULT_REPORT_VISIBILITY.timeframes };
+  const timeframes = createDefaultTimeframeVisibilityMap(true);
   if (raw?.timeframes) {
-    for (const tf of TIMEFRAME_ORDER) {
-      if (raw.timeframes[tf] !== undefined) {
-        timeframes[tf] = Boolean(raw.timeframes[tf]);
+    for (const tf of ALL_TIMEFRAME_ORDER) {
+      if ((raw.timeframes as Record<string, boolean | undefined>)[tf] !== undefined) {
+        timeframes[tf] = Boolean((raw.timeframes as Record<string, boolean | undefined>)[tf]);
       }
     }
   }
@@ -1088,7 +1584,7 @@ export function normalizeReportVisibilityConfig(
   const legacyFields = raw?.timeframeFields || DEFAULT_REPORT_VISIBILITY.timeframeFields!;
   const perTimeframeFields: Record<TimeframeId, TimeframeDeepFieldsVisibility> = createDefaultPerTimeframeFields();
 
-  for (const tf of TIMEFRAME_ORDER) {
+  for (const tf of ALL_TIMEFRAME_ORDER) {
     const existing = raw?.perTimeframeFields?.[tf];
     perTimeframeFields[tf] = {
       overallInterpretation: existing?.overallInterpretation !== undefined
@@ -1167,6 +1663,7 @@ export function normalizeReportVisibilityConfig(
 
   const notesAndLevels = {
     openingCandleLevels: raw?.notesAndLevels?.openingCandleLevels !== false,
+    retailStrategy: raw?.notesAndLevels?.retailStrategy !== false,
     generalSupplyDemand: raw?.notesAndLevels?.generalSupplyDemand !== false,
     overallNotes: raw?.notesAndLevels?.overallNotes !== false,
     matchingValues: raw?.notesAndLevels?.matchingValues !== false,
@@ -1402,6 +1899,15 @@ export interface BackupData {
   scopedMyJournalDrafts?: Record<string, any>;
   scopedStrategyDrafts?: Record<string, Partial<TradingStrategy>>;
   scopedInstrumentsConfigs?: Record<string, InstrumentsConfig>;
+  scopedFeaturePreferences?: Record<string, AppFeaturePreferences>;
+  alertRules?: PriceAlertRule[];
+  appNotifications?: AppNotification[];
+  liveDailyArchives?: LiveDailyArchive[];
+  finalReviews?: FinalReviewSnapshot[];
+  reviewAmendments?: ReviewAmendment[];
+  reviewDrafts?: ReviewDraftRecord[];
+  dailyDayMeta?: DailyDayMeta[];
+  importBatches?: ImportBatchProvenance[];
   ownership?: {
     exportedByAccountId: string;
     totalJournalEntries: number;
@@ -1419,6 +1925,7 @@ export interface BackupData {
     journalVisibilityConfig?: JournalVisibilityConfig;
     performanceVisibilityConfig?: PerformanceVisibilityConfig;
     instrumentsConfig?: InstrumentsConfig;
+    featurePreferences?: AppFeaturePreferences;
   };
   workingSessions?: Record<string, unknown>;
 }
@@ -1446,15 +1953,7 @@ export const LIVE_SCENARIO_STATUSES: LiveScenarioStatus[] = [
   'Completed',
 ];
 
-export type LiveConfirmationTimeframe =
-  | 'Weekly'
-  | 'Daily'
-  | '4H'
-  | '1H'
-  | '15M'
-  | '5M'
-  | '1M'
-  | '';
+export type LiveConfirmationTimeframe = TimeframeId | '';
 
 export interface LiveLevelZone {
   id: string;
@@ -1556,6 +2055,8 @@ export interface LiveWorkspaceData {
   id: string; // e.g. live_workspace_local or live_workspace_<userId>
   ownerScope: string;
   activePair: string;
+  sessionDate?: string; // YYYY-MM-DD in workspace timezone
+  sessionTimezone?: string;
   instruments: Record<string, LiveInstrumentState>;
   updatedAt: number;
 }
@@ -1677,7 +2178,7 @@ export function createInitialAnalysisData(pair: TradingPair = 'XAUUSD', visibili
   }
   
   const timeframes = {} as Record<TimeframeId, TimeframeData>;
-  for (const tf of TIMEFRAME_ORDER) {
+  for (const tf of ALL_TIMEFRAME_ORDER) {
     timeframes[tf] = createEmptyTimeframeData(tf);
   }
 
@@ -1695,6 +2196,7 @@ export function createInitialAnalysisData(pair: TradingPair = 'XAUUSD', visibili
     majorLiquidityWatchlist: '',
     supplyDemandLevels: [],
     openingCandles: [],
+    retailStrategies: [],
     scenarios: [],
     trades: [],
     overallNotes: '',
@@ -1703,3 +2205,521 @@ export function createInitialAnalysisData(pair: TradingPair = 'XAUUSD', visibili
     updatedAt: Date.now(),
   };
 }
+
+// ============================================================================
+// Display Views, Feature Preferences, Daily Discipline, Imports & Reviews
+// ============================================================================
+
+export type ScenarioDisplayView = 'classic' | 'minimal' | 'trading_desk';
+export type LiveDisplayView = 'classic' | 'focus';
+export type ReportsDisplayView = 'classic' | 'calendar';
+export type ScenarioSortMode = 'number' | 'grade_desc';
+
+export type DailyDisciplineActiveDaysMode = 'every_day' | 'weekdays';
+
+export interface DailyDisciplineGoalsConfig {
+  enabled: boolean;
+  analysisTargetPerDay: number; // Positive integer >= 1 (default 1)
+  closingAssessmentTargetPerDay: number; // Positive integer >= 1 (default 1)
+  activeDaysMode: DailyDisciplineActiveDaysMode;
+  /** Weekday numbers (0=Sun..6=Sat) active when activeDaysMode === 'weekdays' */
+  activeWeekdays: number[];
+  showCard: boolean;
+  enableInAppReminder: boolean;
+}
+
+export interface DailyDisciplineTargetHistoryEntry {
+  id: string;
+  effectiveDate: string; // YYYY-MM-DD in active timezone
+  enabled: boolean;
+  analysisTargetPerDay: number;
+  closingAssessmentTargetPerDay: number;
+  activeDaysMode: DailyDisciplineActiveDaysMode;
+  activeWeekdays: number[];
+  recordedAt: number;
+}
+
+export function createDefaultDailyDisciplineGoalsConfig(): DailyDisciplineGoalsConfig {
+  return {
+    enabled: true,
+    analysisTargetPerDay: 1,
+    closingAssessmentTargetPerDay: 1,
+    activeDaysMode: 'every_day',
+    activeWeekdays: [1, 2, 3, 4, 5],
+    showCard: true,
+    enableInAppReminder: false,
+  };
+}
+
+export function normalizeDailyDisciplineGoalsConfig(
+  raw?: Partial<DailyDisciplineGoalsConfig> | null
+): DailyDisciplineGoalsConfig {
+  const defaults = createDefaultDailyDisciplineGoalsConfig();
+  const rawAnalysis = Number(raw?.analysisTargetPerDay);
+  const analysisTargetPerDay =
+    Number.isFinite(rawAnalysis) && rawAnalysis >= 1 ? Math.max(1, Math.floor(rawAnalysis)) : defaults.analysisTargetPerDay;
+  const rawClosing = Number(raw?.closingAssessmentTargetPerDay);
+  const closingAssessmentTargetPerDay =
+    Number.isFinite(rawClosing) && rawClosing >= 1 ? Math.max(1, Math.floor(rawClosing)) : defaults.closingAssessmentTargetPerDay;
+  const activeDaysMode: DailyDisciplineActiveDaysMode =
+    raw?.activeDaysMode === 'weekdays' ? 'weekdays' : 'every_day';
+  const rawDays = Array.isArray(raw?.activeWeekdays)
+    ? Array.from(
+        new Set(
+          raw!.activeWeekdays
+            .map((d) => Number(d))
+            .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+        )
+      ).sort((a, b) => a - b)
+    : [];
+  const activeWeekdays = rawDays.length > 0 ? rawDays : [...defaults.activeWeekdays];
+
+  return {
+    enabled: raw?.enabled !== false,
+    analysisTargetPerDay,
+    closingAssessmentTargetPerDay,
+    activeDaysMode,
+    activeWeekdays,
+    showCard: raw?.showCard !== false,
+    enableInAppReminder: raw?.enableInAppReminder === true,
+  };
+}
+
+export function normalizeDailyDisciplineTargetHistory(
+  raw?: DailyDisciplineTargetHistoryEntry[] | null
+): DailyDisciplineTargetHistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const deduped = new Map<string, DailyDisciplineTargetHistoryEntry>();
+  for (const item of raw) {
+    if (!item || typeof item.effectiveDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(item.effectiveDate)) {
+      continue;
+    }
+    const norm = normalizeDailyDisciplineGoalsConfig(item);
+    const entry: DailyDisciplineTargetHistoryEntry = {
+      id: item.id || `dd_hist_${item.effectiveDate}`,
+      effectiveDate: item.effectiveDate,
+      enabled: norm.enabled,
+      analysisTargetPerDay: norm.analysisTargetPerDay,
+      closingAssessmentTargetPerDay: norm.closingAssessmentTargetPerDay,
+      activeDaysMode: norm.activeDaysMode,
+      activeWeekdays: norm.activeWeekdays,
+      recordedAt: typeof item.recordedAt === 'number' ? item.recordedAt : Date.now(),
+    };
+    const existing = deduped.get(entry.effectiveDate);
+    if (!existing || entry.recordedAt >= existing.recordedAt) {
+      deduped.set(entry.effectiveDate, entry);
+    }
+  }
+  return Array.from(deduped.values()).sort((a, b) => {
+    const cmp = a.effectiveDate.localeCompare(b.effectiveDate);
+    return cmp !== 0 ? cmp : a.recordedAt - b.recordedAt;
+  });
+}
+
+export type ImportProfileType = 'market_structure' | 'retail_strategy';
+export type ImportExtractionMethod = 'pdf_text' | 'ocr_local' | 'external_multimodal';
+
+export interface ImportBatchProvenance {
+  id: string;
+  ownerScope: string;
+  targetReportId: string;
+  fileName: string;
+  fileType: string;
+  fileSizeBytes: number;
+  fingerprintSha256: string;
+  profile: ImportProfileType;
+  extractionMethod: ImportExtractionMethod;
+  pageCount: number;
+  appliedFieldKeys: string[];
+  skippedSections: string[];
+  unmappedNotesCount: number;
+  importedAt: number;
+}
+
+export interface AppFeaturePreferences {
+  scenarioView: ScenarioDisplayView;
+  scenarioSortMode: ScenarioSortMode;
+  liveView: LiveDisplayView;
+  reportsView: ReportsDisplayView;
+  defaultTimeframeBiasMode: 'auto' | 'manual';
+  showAutoManualBiasControls: boolean;
+  showStructureFocus: boolean;
+  openStructureFocusByDefault: boolean;
+  calendarShowAnalysisCount: boolean;
+  calendarShowTradeCount: boolean;
+  calendarShowScenarioCount: boolean;
+  calendarShowReviewIndicator: boolean;
+  calendarShowEmptyDayLabels: boolean;
+  enableAlignmentCelebration: boolean;
+  enableAlignmentNotifications: boolean;
+  enablePriceAlertNotifications: boolean;
+  enableReviewReminders: boolean;
+  includeEmptyReviewReminderDays: boolean;
+  weeklyCompletesDailyReview: boolean;
+  dailyDiscipline?: DailyDisciplineGoalsConfig;
+  dailyDisciplineTargetHistory?: DailyDisciplineTargetHistoryEntry[];
+  timezone: string;
+  updatedAt?: number;
+}
+
+export function getResolvedDefaultTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+export function createDefaultAppFeaturePreferences(): AppFeaturePreferences {
+  return {
+    scenarioView: 'classic',
+    scenarioSortMode: 'number',
+    liveView: 'classic',
+    reportsView: 'classic',
+    defaultTimeframeBiasMode: 'auto',
+    showAutoManualBiasControls: true,
+    showStructureFocus: true,
+    openStructureFocusByDefault: false,
+    calendarShowAnalysisCount: true,
+    calendarShowTradeCount: true,
+    calendarShowScenarioCount: false,
+    calendarShowReviewIndicator: false,
+    calendarShowEmptyDayLabels: false,
+    enableAlignmentCelebration: true,
+    enableAlignmentNotifications: true,
+    enablePriceAlertNotifications: true,
+    enableReviewReminders: true,
+    includeEmptyReviewReminderDays: false,
+    weeklyCompletesDailyReview: false,
+    dailyDiscipline: createDefaultDailyDisciplineGoalsConfig(),
+    dailyDisciplineTargetHistory: [],
+    timezone: getResolvedDefaultTimezone(),
+  };
+}
+
+export function normalizeAppFeaturePreferences(
+  raw?: (Partial<AppFeaturePreferences> & { reportsView?: string }) | null
+): AppFeaturePreferences {
+  const defaults = createDefaultAppFeaturePreferences();
+  const scenarioView: ScenarioDisplayView =
+    raw?.scenarioView === 'minimal' || raw?.scenarioView === 'trading_desk' || raw?.scenarioView === 'classic'
+      ? raw.scenarioView
+      : 'classic';
+  const scenarioSortMode: ScenarioSortMode =
+    raw?.scenarioSortMode === 'grade_desc' || raw?.scenarioSortMode === 'number'
+      ? raw.scenarioSortMode
+      : 'number';
+  const liveView: LiveDisplayView =
+    raw?.liveView === 'focus' || raw?.liveView === 'classic'
+      ? raw.liveView
+      : 'classic';
+  // Migrate deprecated 'minimal' Reports view seamlessly to 'classic'
+  const reportsView: ReportsDisplayView =
+    raw?.reportsView === 'calendar' ? 'calendar' : 'classic';
+  const defaultTimeframeBiasMode: 'auto' | 'manual' =
+    raw?.defaultTimeframeBiasMode === 'manual' ? 'manual' : 'auto';
+  const tz = typeof raw?.timezone === 'string' && raw.timezone.trim()
+    ? raw.timezone.trim()
+    : defaults.timezone;
+
+  return {
+    scenarioView,
+    scenarioSortMode,
+    liveView,
+    reportsView,
+    defaultTimeframeBiasMode,
+    showAutoManualBiasControls: raw?.showAutoManualBiasControls !== false,
+    showStructureFocus: raw?.showStructureFocus !== false,
+    openStructureFocusByDefault: raw?.openStructureFocusByDefault === true,
+    calendarShowAnalysisCount: raw?.calendarShowAnalysisCount !== false,
+    calendarShowTradeCount: raw?.calendarShowTradeCount !== false,
+    calendarShowScenarioCount: raw?.calendarShowScenarioCount === true,
+    calendarShowReviewIndicator: raw?.calendarShowReviewIndicator === true,
+    calendarShowEmptyDayLabels: raw?.calendarShowEmptyDayLabels === true,
+    enableAlignmentCelebration: raw?.enableAlignmentCelebration !== false,
+    enableAlignmentNotifications: raw?.enableAlignmentNotifications !== false,
+    enablePriceAlertNotifications: raw?.enablePriceAlertNotifications !== false,
+    enableReviewReminders: raw?.enableReviewReminders !== false,
+    includeEmptyReviewReminderDays: raw?.includeEmptyReviewReminderDays === true,
+    weeklyCompletesDailyReview: raw?.weeklyCompletesDailyReview === true,
+    dailyDiscipline: normalizeDailyDisciplineGoalsConfig(raw?.dailyDiscipline),
+    dailyDisciplineTargetHistory: normalizeDailyDisciplineTargetHistory(raw?.dailyDisciplineTargetHistory),
+    timezone: tz,
+    updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : undefined,
+  };
+}
+
+export type AlertRuleCondition = 'crosses_above' | 'crosses_below' | 'enters_zone';
+export type AlertRuleStatus = 'armed' | 'triggered' | 'paused';
+
+export interface PriceAlertRule {
+  id: string;
+  ownerScope: string;
+  pair: string;
+  source: 'public_rest' | 'manual';
+  condition: AlertRuleCondition;
+  targetPrice?: string;
+  zoneLow?: string;
+  zoneHigh?: string;
+  planDirection?: 'Buy' | 'Sell' | '';
+  linkedScenarioId?: string;
+  linkedLevelId?: string;
+  label: string;
+  enabled: boolean;
+  onceOnly: boolean;
+  status: AlertRuleStatus;
+  baselinePrice?: number | null;
+  baselineTimestamp?: number | null;
+  lastEvaluatedPrice?: number | null;
+  lastEvaluatedAt?: number | null;
+  lastTriggeredAt?: number | null;
+  lastTriggeredReason?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type AppNotificationType = 'price_zone' | 'confirmed_alignment' | 'review_reminder' | 'daily_discipline';
+
+export interface AppNotification {
+  id: string;
+  ownerScope: string;
+  type: AppNotificationType;
+  title: string;
+  message: string;
+  triggerReason: string;
+  pair?: string;
+  deepLink?: {
+    view: 'analysis' | 'reports' | 'live' | 'performance';
+    reportId?: string;
+    scenarioId?: string;
+    reviewDate?: string;
+    periodType?: ReviewPeriodType;
+  };
+  dedupeKey?: string;
+  read: boolean;
+  snoozedUntil?: number;
+  dismissed?: boolean;
+  createdAt: number;
+}
+
+export interface LiveDailyArchive {
+  id: string;
+  ownerScope: string;
+  sessionDate: string; // YYYY-MM-DD in archive timezone
+  timezone: string;
+  archivedAt: number;
+  savedToJournal?: boolean;
+  journalEntryId?: string;
+  reflectionAdded?: boolean;
+  workspaceSnapshot: LiveWorkspaceData;
+}
+
+export interface DayCurrencyPnlSummary {
+  currency: string;
+  total: number;
+  tradeCount: number;
+  includesManualDaily: boolean;
+  manualAmount?: number;
+}
+
+export interface SelectedDaySummaryMetrics {
+  dateKey: string;
+  analysisReportsCount: number;
+  scenariosCreatedCount: number;
+  executedScenariosCount: number;
+  executedScenarioIds: string[];
+  tradesTakenCount: number;
+  includedReportIds: string[];
+  includedTradeIds: string[];
+  outcomes: {
+    win: number;
+    loss: number;
+    breakeven: number;
+    open: number;
+  };
+  realizedPnlByCurrency: Record<string, DayCurrencyPnlSummary>;
+  hasMixedCurrencies: boolean;
+  hasVerifiedRealizedPnl: boolean;
+  manualDailyPnl?: string;
+  manualPnlCurrency?: string;
+  overallNote: string;
+}
+
+export const REVIEW_ASSESSMENT_PRESETS = [
+  'No trade today',
+  'Analysis followed plan; execution followed plan',
+  'Analysis followed plan; execution needs improvement',
+  'Analysis needs improvement; execution followed plan',
+  'Needs improvement across analysis & execution',
+  'Custom assessment',
+] as const;
+
+export type ReviewAssessmentPreset = typeof REVIEW_ASSESSMENT_PRESETS[number];
+
+export type ReviewPeriodType = 'daily' | 'weekly' | 'monthly';
+
+export type IndividualProcessAssessment =
+  | 'Followed my analysis process'
+  | 'Partly followed my process'
+  | 'Did not follow my process'
+  | 'Not assessed';
+
+export const INDIVIDUAL_PROCESS_ASSESSMENT_OPTIONS: ReadonlyArray<IndividualProcessAssessment> = [
+  'Followed my analysis process',
+  'Partly followed my process',
+  'Did not follow my process',
+  'Not assessed',
+];
+
+export type IndividualExecutionAssessment =
+  | 'Followed the execution plan'
+  | 'Partly followed the plan'
+  | 'Did not follow the plan'
+  | 'No trade taken'
+  | 'Not assessed';
+
+export const INDIVIDUAL_EXECUTION_ASSESSMENT_OPTIONS: ReadonlyArray<IndividualExecutionAssessment> = [
+  'Followed the execution plan',
+  'Partly followed the plan',
+  'Did not follow the plan',
+  'No trade taken',
+  'Not assessed',
+];
+
+export interface IndividualReportAssessment {
+  reportId: string;
+  reportRevision?: number;
+  reportUpdatedAt?: number;
+  reportTitle: string;
+  pair: string;
+  date: string;
+  scenariosCount: number;
+  tradesCount: number;
+  processAssessment: IndividualProcessAssessment;
+  executionAssessment: IndividualExecutionAssessment;
+  whatDoneWell: string;
+  whatNeedsImprovement: string;
+  lessonOrNote: string;
+  assessedAt?: number;
+}
+
+export interface FinalReviewDaySummary {
+  dateKey: string;
+  status: 'Completed' | 'Draft' | 'Missing';
+  finalReviewId?: string;
+  analysisQuality?: string;
+  executionQuality?: string;
+  assessmentHeadline?: string;
+  lessons?: string;
+  overallNote?: string;
+  reportsCount: number;
+  tradesCount: number;
+  individualAssessments?: IndividualReportAssessment[];
+}
+
+export interface FinalReviewWeekSummary {
+  weekKey: string;
+  startDate: string;
+  endDate: string;
+  status: 'Completed' | 'Draft' | 'Missing';
+  finalReviewId?: string;
+  completedDailyCount: number;
+  totalDays: number;
+  analysisQuality?: string;
+  executionQuality?: string;
+  lessons?: string;
+  overallNote?: string;
+  reportsCount: number;
+  tradesCount: number;
+}
+
+export interface ReviewDraftRecord {
+  id: string; // `review_draft::${ownerScope}::${periodType}::${periodKey}`
+  ownerScope: string;
+  periodType: ReviewPeriodType;
+  periodKey: string;
+  timezone: string;
+  assessmentPreset: ReviewAssessmentPreset;
+  customAssessment: string;
+  analysisQuality: string;
+  executionQuality: string;
+  reasonForNoTrade: string;
+  noTradeReflection?: string;
+  lessons: string;
+  whatToRepeat: string;
+  whatToChange: string;
+  overallNote: string;
+  includesPrivateNotes: boolean;
+  individualAssessments: Record<string, IndividualReportAssessment>;
+  updatedAt: number;
+}
+
+export interface ReviewedItemSnapshot {
+  reportId: string;
+  reportRevision?: number;
+  reportUpdatedAt?: number;
+  title: string;
+  pair: string;
+  date: string;
+  scenariosCount: number;
+  validCount: number;
+  invalidCount: number;
+  tradesCount: number;
+}
+
+export interface FinalReviewSnapshot {
+  id: string;
+  ownerScope: string;
+  periodType: ReviewPeriodType;
+  periodKey: string; // YYYY-MM-DD | YYYY-Www | YYYY-MM
+  periodLabel: string;
+  periodStartDate?: string;
+  periodEndDate?: string;
+  timezone: string;
+  finalizedAt: number;
+  assessmentPreset: ReviewAssessmentPreset;
+  customAssessment: string;
+  assessmentHeadline: string;
+  analysisQuality: string;
+  executionQuality: string;
+  reasonForNoTrade: string;
+  noTradeReflection?: string;
+  lessons: string;
+  whatToRepeat?: string;
+  whatToChange?: string;
+  overallNote: string;
+  frozenMetrics: SelectedDaySummaryMetrics;
+  includedReportIds: string[];
+  includedTradeIds: string[];
+  reviewedItemsSnapshot: ReviewedItemSnapshot[];
+  individualAssessments?: IndividualReportAssessment[];
+  daySummaries?: FinalReviewDaySummary[];
+  weekSummaries?: FinalReviewWeekSummary[];
+  unassessedReportIds?: string[];
+  acknowledgedUnassessed?: boolean;
+  includesPrivateNotes: boolean;
+  immutable: true;
+}
+
+export interface ReviewAmendment {
+  id: string;
+  ownerScope: string;
+  parentReviewId: string;
+  periodType: ReviewPeriodType;
+  periodKey: string;
+  reason: string;
+  correctedNotes: string;
+  correctedQualityNotes?: string;
+  createdAt: number;
+}
+
+export interface DailyDayMeta {
+  id: string; // `${ownerScope}_${date}`
+  ownerScope: string;
+  date: string; // YYYY-MM-DD
+  overallNote: string;
+  manualDailyPnl?: string;
+  manualPnlCurrency?: string;
+  updatedAt: number;
+}
+

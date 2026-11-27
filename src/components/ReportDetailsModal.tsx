@@ -27,21 +27,31 @@ import {
   DEFAULT_REPORT_VISIBILITY,
   JournalEntry,
   JournalLaunchContext,
+  ALL_TIMEFRAME_ORDER,
+  EXTENDED_TIMEFRAME_ORDER,
+  getAlignmentTimeframes,
+  getTimeframeDisplayLabel,
   PlannedScenario,
   RecordedTrade,
   ReportPresentationConfig,
   ReportVisibilityConfig,
   SavedReport,
+  ScenarioDisplayView,
+  ScenarioExecution,
+  ScenarioSortMode,
+  ScenarioValidity,
   TIMEFRAME_ORDER,
   TimeframeId,
   TradingPair,
   TradeOutcome,
   getPersonalBiasLabel,
   isHigherPersonalBiasTimeframe,
+  normalizeScenarioMeta,
   normalizeStructureDirectionAndConfirmation,
 } from '../types/journal';
 import {
   getAllJournalEntries,
+  getUserFeaturePreferences,
   getUserReportPresentationConfig,
   isJournalEntryOwnedByScope,
 } from '../services/db';
@@ -52,6 +62,8 @@ import {
   formatTradeCombinedStatus,
   getTimeframeStructureAlignment,
   getTimeframePairAlignments,
+  isTimeframeDataPopulated,
+  sortScenariosByPreference,
 } from '../utils/analysisUtils';
 import { getChartImageUrl } from '../services/cloudSync';
 import { useAuth } from '../context/AuthContext';
@@ -78,6 +90,11 @@ interface ReportDetailsModalProps {
   onSavePreparationJournal?: (entry: JournalEntry) => Promise<void>;
   initialTradeDraft?: any;
   onTradeDraftChange?: (draft: any) => void;
+  scenarioView?: ScenarioDisplayView;
+  scenarioSortMode?: ScenarioSortMode;
+  copiedFromTitle?: string;
+  initialScenarioId?: string;
+  returnActionLabel?: string;
 }
 
 export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
@@ -93,6 +110,11 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
   onSavePreparationJournal,
   initialTradeDraft,
   onTradeDraftChange,
+  scenarioView: scenarioViewProp,
+  scenarioSortMode: scenarioSortModeProp,
+  copiedFromTitle,
+  initialScenarioId,
+  returnActionLabel,
 }) => {
   const { user } = useAuth();
   // View mode: 'standard' (Normal report details) is the default; 'organized' for sheet layout
@@ -101,16 +123,7 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
   const [isPdfChooserOpen, setIsPdfChooserOpen] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [imagesMap, setImagesMap] = useState<Record<string, string>>({});
-  const [expandedImages, setExpandedImages] = useState<Record<TimeframeId, boolean>>({
-    Monthly: false,
-    Weekly: false,
-    Daily: false,
-    '4H': false,
-    '1H': false,
-    '15M': false,
-    '5M': false,
-    '1M': false,
-  });
+  const [expandedImages, setExpandedImages] = useState<Partial<Record<TimeframeId, boolean>>>({});
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [activeViewerImage, setActiveViewerImage] = useState<{ url: string; title: string } | null>(
     null
@@ -119,7 +132,6 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
   const [scenarioTradeDraft, setScenarioTradeDraft] = useState<any>(null);
   const [editingTrade, setEditingTrade] = useState<RecordedTrade | null>(null);
   const [deleteTradeConfirmId, setDeleteTradeConfirmId] = useState<string | null>(null);
-  const [invalidatingScenarioId, setInvalidatingScenarioId] = useState<string | null>(null);
   const [isEditScenariosOpen, setIsEditScenariosOpen] = useState(false);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [copiedToLiveScenarioId, setCopiedToLiveScenarioId] = useState<string | null>(null);
@@ -151,16 +163,17 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
     setDeleteTradeConfirmId(null);
   };
 
-  const handleToggleScenarioInvalid = async (sc: PlannedScenario) => {
+  const handleSetScenarioValidity = async (sc: PlannedScenario, nextValidity: ScenarioValidity) => {
     if (!report || !onUpdateReport) return;
     const targetId = sc.id;
-    const isCurrentlyInvalid = Boolean(sc.isInvalid || sc.status === 'Invalid');
+    const isNextInvalid = nextValidity === 'Invalid';
     const updatedScenarios = (report.scenarios || []).map((s) => {
       if (s.id !== targetId) return s;
       return {
         ...s,
-        isInvalid: !isCurrentlyInvalid,
-        status: (!isCurrentlyInvalid ? 'Invalid' : 'Active') as 'Active' | 'Invalid',
+        validity: nextValidity,
+        isInvalid: isNextInvalid,
+        status: (isNextInvalid ? 'Invalid' : 'Active') as 'Active' | 'Invalid',
         updatedAt: Date.now(),
       };
     });
@@ -172,45 +185,92 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
     };
 
     await onUpdateReport(updatedReport);
-    setInvalidatingScenarioId(null);
   };
 
-  const handleTakeTradeForScenario = (sc: PlannedScenario) => {
-    if (!report || sc.isInvalid) return;
-    setScenarioTradeDraft({
-      selectedScenarioId: sc.id,
-      direction: (sc.direction === 'Buy' || sc.direction === 'Sell') ? sc.direction : 'Buy',
-      session: (report.session as any) || 'London',
-      timeframeTaken: '5M',
-      entryPrice: '',
-      stopLoss: '',
-      takeProfit: '',
-      exitPrice: '',
-      riskReward: '',
-      outcome: 'Open',
-      rulesFollowed: true,
-      notes: `Trade executed on ${sc.label || 'Scenario'}: ${sc.description || ''}`,
-      tradeDate: report.date || new Date().toISOString().slice(0, 10),
-      tradeTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }),
+  const handleSetScenarioExecution = async (sc: PlannedScenario, nextExec: ScenarioExecution) => {
+    if (!report || !onUpdateReport) return;
+    if (nextExec === 'Taken') {
+      handleTakeTradeForScenario(sc);
+      return;
+    }
+    const updatedScenarios = (report.scenarios || []).map((s) =>
+      s.id === sc.id ? { ...s, executionStatus: nextExec, updatedAt: Date.now() } : s
+    );
+    await onUpdateReport({
+      ...report,
+      scenarios: updatedScenarios,
+      updatedAt: Date.now(),
     });
+  };
+
+  const buildScenarioTradeDraft = (sc: PlannedScenario) => ({
+    selectedScenarioId: sc.id,
+    direction: (sc.direction === 'Buy' || sc.direction === 'Sell') ? sc.direction : 'Buy',
+    session: (report?.session as any) || 'London',
+    timeframeTaken: '5M',
+    entryPrice: '',
+    stopLoss: '',
+    takeProfit: '',
+    exitPrice: '',
+    riskReward: '',
+    outcome: 'Open',
+    rulesFollowed: true,
+    notes: `Trade executed on ${sc.label || 'Scenario'}: ${sc.description || ''}`,
+    tradeDate: report?.date || new Date().toISOString().slice(0, 10),
+    tradeTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }),
+  });
+
+  const handleTakeTradeForScenario = (sc: PlannedScenario) => {
+    if (!report) return;
+    const meta = normalizeScenarioMeta(sc);
+    if (meta.validity === 'Invalid') return;
+    const linkedTrades = (report.trades || []).filter((t) => t.scenarioId === sc.id);
+    if (linkedTrades.length > 0) {
+      // Existing linked trade found: open existing trade first; user can explicitly click "+ Add another trade"
+      setScenarioTradeDraft(null);
+      setEditingTrade(linkedTrades[0]);
+      setIsTakeTradeOpen(true);
+      return;
+    }
+    setScenarioTradeDraft(buildScenarioTradeDraft(sc));
     setEditingTrade(null);
     setIsTakeTradeOpen(true);
   };
 
+  const handleAddAnotherTradeForScenario = (scenarioId: string) => {
+    if (!report) return;
+    const sc = (report.scenarios || []).find((s) => s.id === scenarioId);
+    if (!sc) return;
+    setEditingTrade(null);
+    setScenarioTradeDraft(buildScenarioTradeDraft(sc));
+    setIsTakeTradeOpen(true);
+  };
+
   const [presentationConfig, setPresentationConfig] = useState<ReportPresentationConfig>(DEFAULT_REPORT_PRESENTATION);
+  const [loadedScenarioView, setLoadedScenarioView] = useState<ScenarioDisplayView>('classic');
+  const [loadedScenarioSortMode, setLoadedScenarioSortMode] = useState<ScenarioSortMode>('number');
   const [overrideShowAll, setOverrideShowAll] = useState(false);
+
+  const activeScenarioView = scenarioViewProp || loadedScenarioView;
+  const activeScenarioSortMode = scenarioSortModeProp || loadedScenarioSortMode;
 
   const onViewModeChangeRef = useRef(onViewModeChange);
   useEffect(() => {
     onViewModeChangeRef.current = onViewModeChange;
   }, [onViewModeChange]);
 
-  // Load presentation config, scoped journal counts, and ensure Normal details view is default
+  // Load presentation config, feature display preferences, scoped journal counts, and ensure Normal details view is default
   useEffect(() => {
     if (isOpen) {
       getUserReportPresentationConfig().then((cfg) => {
         setPresentationConfig(cfg);
       });
+      getUserFeaturePreferences(user?.id)
+        .then((prefs) => {
+          setLoadedScenarioView(prefs.scenarioView);
+          setLoadedScenarioSortMode(prefs.scenarioSortMode);
+        })
+        .catch(() => {});
       getAllJournalEntries()
         .then((entries) => {
           const counts: Record<string, number> = {};
@@ -230,7 +290,6 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
       setOverrideShowAll(false);
       setPdfError(null);
       setScenarioTradeDraft(null);
-      setInvalidatingScenarioId(null);
       setQuickUpdatedTradeId(null);
     } else {
       setPdfError(null);
@@ -314,13 +373,17 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
 
     const loadImages = async () => {
       const map: Record<string, string> = {};
-      const loadPromises = TIMEFRAME_ORDER.map(async (tf) => {
-        const tfData = report.timeframes[tf];
+      const tfKeys = Array.from(
+        new Set([...ALL_TIMEFRAME_ORDER, ...Object.keys(report.timeframes || {})])
+      );
+      const loadPromises = tfKeys.map(async (tf) => {
+        const tfData = (report.timeframes as Record<string, { chartImageId?: string } | undefined>)?.[tf];
         if (tfData?.chartImageId) {
           try {
             const url = await getChartImageUrl(user?.id || null, tfData.chartImageId);
             if (url) {
               map[tf] = url;
+              map[tfData.chartImageId] = url;
             }
           } catch (e) {
             console.error(`Failed to load image for ${tf}:`, e);
@@ -328,7 +391,19 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
         }
       });
 
-      await Promise.all(loadPromises);
+      const retailPromises = (report.retailStrategies || []).map(async (entry) => {
+        if (!entry.chartImageId) return;
+        try {
+          const url = await getChartImageUrl(user?.id || null, entry.chartImageId);
+          if (url) {
+            map[entry.chartImageId] = url;
+          }
+        } catch (e) {
+          console.error(`Failed to load retail chart image:`, e);
+        }
+      });
+
+      await Promise.all([...loadPromises, ...retailPromises]);
       if (!isCancelled) {
         setImagesMap(map);
       }
@@ -352,8 +427,17 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
       updatedTrades = [trade, ...currentTrades];
     }
 
+    const updatedScenarios = trade.scenarioId
+      ? (report.scenarios || []).map((sc) =>
+          sc.id === trade.scenarioId
+            ? { ...sc, executionStatus: 'Taken' as const, updatedAt: Date.now() }
+            : sc
+        )
+      : report.scenarios;
+
     const updatedReport: SavedReport = {
       ...report,
+      scenarios: updatedScenarios,
       trades: updatedTrades,
       updatedAt: Date.now(),
     };
@@ -379,10 +463,6 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
       setDeleteTradeConfirmId(null);
       return true;
     }
-    if (invalidatingScenarioId) {
-      setInvalidatingScenarioId(null);
-      return true;
-    }
     if (editingTrade) {
       setEditingTrade(null);
       return true;
@@ -406,7 +486,6 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
     activeViewerImage,
     showDeleteConfirm,
     deleteTradeConfirmId,
-    invalidatingScenarioId,
     editingTrade,
     isTakeTradeOpen,
     isEditScenariosOpen,
@@ -561,12 +640,38 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
     };
   }, [isOpen, report?.id, handleBackAction]);
 
+  // Scroll to & highlight target scenario when navigated from Performance Drilldown
+  useEffect(() => {
+    if (!isOpen || !initialScenarioId) return;
+    if (viewMode !== 'standard') {
+      setViewMode('standard');
+    }
+    const timer = window.setTimeout(() => {
+      const container = bodyContainerRef.current;
+      if (!container) return;
+      const targetEl = container.querySelector<HTMLElement>(
+        `[data-scenario-id="${initialScenarioId}"]`
+      );
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 90);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, initialScenarioId, report?.id]);
+
   if (!isOpen || !report) return null;
 
-  const alignment = calculateOverallAlignment(report.timeframes);
+  const reportAlignmentTimeframes = getAlignmentTimeframes(report.visibilityConfig);
+  const alignment = calculateOverallAlignment(report.timeframes, reportAlignmentTimeframes);
   const matchingValues = findMatchingValues(report.timeframes, {
     supplyDemandLevels: report.supplyDemandLevels,
     openingCandles: report.openingCandles,
+  });
+  const displayTimeframes = ALL_TIMEFRAME_ORDER.filter((tf) => {
+    if (secVis.timeframes && secVis.timeframes[tf] === false) return false;
+    if ((TIMEFRAME_ORDER as TimeframeId[]).includes(tf)) return true;
+    if (reportAlignmentTimeframes.includes(tf)) return true;
+    return isTimeframeDataPopulated(report.timeframes?.[tf]);
   });
 
   const toggleImageExpand = (tf: TimeframeId) => {
@@ -755,11 +860,11 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                       type="button"
                       onClick={() => handleBackAction('ui')}
                       className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[44px] min-w-[44px] text-xs font-bold text-app-main hover:bg-app-field rounded-lg transition-colors cursor-pointer border border-app bg-app-secondary"
-                      title="Close report and return to reports list (Esc / Back)"
-                      aria-label="Back to Reports"
+                      title="Close report and return (Esc / Back)"
+                      aria-label={returnActionLabel || 'Back to Reports'}
                     >
                       <ArrowLeft className="w-4 h-4 text-emerald-theme shrink-0" />
-                      <span className="font-semibold text-xs">Back to Reports</span>
+                      <span className="font-semibold text-xs">{returnActionLabel || 'Back to Reports'}</span>
                     </button>
                   )}
 
@@ -832,6 +937,8 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                     onLaunchJournalFromTrade={onLaunchJournalFromTrade}
                     linkedJournalCountByTradeId={linkedJournalCountByTradeId}
                     presentationConfig={{ ...presentationConfig, sectionVisibility: secVis }}
+                    scenarioView={activeScenarioView}
+                    scenarioSortMode={activeScenarioSortMode}
                   />
                   {renderReportActions()}
                 </div>
@@ -852,8 +959,14 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                             {report.status === 'Modified' ? 'Modified' : 'Original Analysis'}
                           </span>
                           {report.copiedFromId && (
-                            <span className="text-app-secondary text-[11px]">
-                              · Copied entry
+                            <span
+                              data-testid="report-details-copy-provenance"
+                              className="text-app-secondary text-[11px] font-medium"
+                            >
+                              · Copied from{' '}
+                              {copiedFromTitle
+                                ? `${copiedFromTitle}`
+                                : `report ${report.copiedFromId.slice(0, 12)}`}
                             </span>
                           )}
                         </div>
@@ -928,13 +1041,19 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                               <span>{alignment.label}</span>
                             </div>
                             <p className="text-xs text-app-secondary mt-0.5">{alignment.detail}</p>
+                            {reportAlignmentTimeframes.length !== TIMEFRAME_ORDER.length ||
+                            reportAlignmentTimeframes.some((tf) => EXTENDED_TIMEFRAME_ORDER.includes(tf as any)) ? (
+                              <p className="text-[11px] text-app-secondary mt-0.5">
+                                Alignment scope ({reportAlignmentTimeframes.length}):{' '}
+                                {reportAlignmentTimeframes.map((tf) => getTimeframeDisplayLabel(tf)).join(', ')}
+                              </p>
+                            ) : null}
                           </div>
                         </div>
 
                         {/* Individual timeframe boxes in exact order with readable direction labels and S / I / F deep structure badges */}
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          {TIMEFRAME_ORDER.map((tf) => {
-                            if (secVis.timeframes && secVis.timeframes[tf] === false) return null;
+                          {displayTimeframes.map((tf) => {
                             const tfData = report.timeframes[tf];
                             const b = tfData?.overallBias;
                             const sNorm = normalizeStructureDirectionAndConfirmation(
@@ -1009,7 +1128,7 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                                 }`}
                               >
                                 <div className="flex items-center gap-1.5">
-                                  <span className="font-bold text-app-main">{tf}:</span>
+                                  <span className="font-bold text-app-main">{getTimeframeDisplayLabel(tf)}:</span>
                                   <span>{b || 'Not selected'}</span>
                                 </div>
                                 {hasAnyStructureVisible && (
@@ -1076,15 +1195,14 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                     </div>
 
                     <div className="space-y-3">
-                      {TIMEFRAME_ORDER.map((tf) => {
-                        if (secVis.timeframes && secVis.timeframes[tf] === false) return null;
+                      {displayTimeframes.map((tf) => {
                         const data = report.timeframes[tf];
                         if (!data) return null;
 
                         const tfFields = secVis.perTimeframeFields?.[tf] || secVis.timeframeFields;
                         const hasImage = Boolean(data.chartImageId);
-                        const isExpanded = expandedImages[tf];
-                        const imgUrl = imagesMap[tf];
+                        const isExpanded = Boolean(expandedImages[tf]);
+                        const imgUrl = imagesMap[tf] || (data.chartImageId ? imagesMap[data.chartImageId] : undefined);
                         const structStatus = getTimeframeStructureAlignment(data);
                         const pairAlignments = getTimeframePairAlignments(tf, report.timeframes, secVis.timeframes);
 
@@ -1095,7 +1213,7 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                           >
                             <div className="flex items-center justify-between gap-2 flex-wrap">
                               <div className="flex items-center gap-2">
-                                <span className="font-bold text-app-main text-sm">{tf}</span>
+                                <span className="font-bold text-app-main text-sm">{getTimeframeDisplayLabel(tf)}</span>
                                 <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${
                                   data.overallBias === 'Bullish'
                                     ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-300'
@@ -1221,13 +1339,27 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                                   </div>
                                 )}
                               {tfFields?.fractalStructure !== false &&
-                                (fractalNorm.direction || fractalNorm.confirmation || data.fractal?.fractalBosAt) && (
+                                (fractalNorm.direction ||
+                                  fractalNorm.confirmation ||
+                                  data.fractal?.fractalBosAt ||
+                                  data.fractal?.swingRelation ||
+                                  data.fractal?.interpretation?.trim()) && (
                                   <div>
                                     <span className="font-semibold text-app-main block">
-                                      Fractal{fractalNorm.direction ? ` — ${fractalNorm.direction}` : ''}
+                                      Fractal (CHoCH){fractalNorm.direction ? ` — ${fractalNorm.direction}` : ''}
                                       {fractalNorm.confirmation ? ` (${fractalNorm.confirmation})` : ''}:
                                     </span>
-                                    <span>BOS: {data.fractal?.fractalBosAt || '—'}</span>
+                                    <span>
+                                      BOS: {data.fractal?.fractalBosAt || '—'}
+                                      {data.fractal?.swingRelation
+                                        ? ` · ${data.fractal.swingRelation === 'pullback' ? 'Pullback' : 'Main Trend'}`
+                                        : ''}
+                                    </span>
+                                    {data.fractal?.interpretation?.trim() && (
+                                      <p className="mt-0.5 text-[11px] text-app-secondary whitespace-pre-wrap">
+                                        {data.fractal.interpretation.trim()}
+                                      </p>
+                                    )}
                                   </div>
                                 )}
                               {tfFields?.liquidityLevels !== false && (data.liquidityLevels || []).length > 0 && (
@@ -1331,7 +1463,7 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                               <div className="text-[11px] text-app-secondary leading-snug">
                                 {group.occurrences.map((o, oIdx) => (
                                   <span key={oIdx} className="inline-block mr-1.5 font-mono">
-                                    <strong className="text-app-main">{o.timeframe}</strong>{' '}
+                                    <strong className="text-app-main">{getTimeframeDisplayLabel(o.timeframe)}</strong>{' '}
                                     <span className="text-[10px] text-app-secondary">({o.field})</span>
                                     {oIdx < group.occurrences.length - 1 ? ',' : ''}
                                   </span>
@@ -1347,36 +1479,101 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                   {/* 4. PLANNED SCENARIOS WITH SCENARIO ACTIONS */}
                   {secVis.scenariosAndTrades?.plannedScenarios !== false && (
                     <div className="space-y-3 border-b border-app pb-5">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
                         <div className="text-xs font-bold text-app-main uppercase tracking-wider">
                           PLANNED SCENARIOS ({report.scenarios?.length || 0})
                         </div>
+                        {onUpdateReport && (
+                          <button
+                            type="button"
+                            onClick={() => setIsEditScenariosOpen(true)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-theme hover:bg-emerald-pale rounded border border-emerald-500/30 transition-colors cursor-pointer"
+                          >
+                            <Edit className="w-3 h-3" />
+                            Edit Scenarios
+                          </button>
+                        )}
                       </div>
 
                       {report.scenarios && report.scenarios.length > 0 ? (
                         <div className="space-y-3">
-                          {report.scenarios.map((sc, idx) => (
+                          {sortScenariosByPreference(report.scenarios, activeScenarioSortMode).map((sc, idx) => {
+                            const linkedTrades = (report.trades || []).filter((t) => t.scenarioId === sc.id);
+                            const primaryLinkedTrade = linkedTrades[0] || null;
+                            const meta = normalizeScenarioMeta(sc, linkedTrades.length);
+                            const isValid = meta.validity === 'Valid';
+                            const isInvalid = meta.validity === 'Invalid';
+                            const isDesk = activeScenarioView === 'trading_desk';
+                            const isHighlightedTarget = Boolean(initialScenarioId && sc.id === initialScenarioId);
+                            return (
                             <div
                               key={sc.id || idx}
-                              className={`p-3.5 rounded-lg border bg-app-field space-y-2 text-xs transition-colors ${
-                                sc.isInvalid || sc.status === 'Invalid'
-                                  ? 'border-rose-300 dark:border-rose-900/60 bg-rose-50/30 dark:bg-rose-950/20'
+                              data-scenario-id={sc.id}
+                              className={`relative overflow-hidden p-3.5 rounded-lg bg-app-field space-y-2 text-xs transition-all ${
+                                isDesk ? 'border-2' : 'border'
+                              } ${
+                                isInvalid
+                                  ? 'border-rose-400 dark:border-rose-800 bg-rose-50/30 dark:bg-rose-950/20'
+                                  : isValid
+                                  ? 'border-emerald-400 dark:border-emerald-800 bg-emerald-50/20 dark:bg-emerald-950/15'
+                                  : isDesk
+                                  ? 'border-slate-400 dark:border-slate-600'
                                   : 'border-app'
-                              }`}
+                              } ${isHighlightedTarget ? 'ring-2 ring-emerald-500 ring-offset-1 ring-offset-app-main' : ''}`}
                             >
-                              <div className="flex items-center justify-between gap-2 flex-wrap pb-1.5 border-b border-app/60">
+                              {isInvalid && (
+                                <svg
+                                  viewBox="0 0 100 100"
+                                  preserveAspectRatio="none"
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute inset-0 w-full h-full text-rose-500/20"
+                                >
+                                  <line x1="2" y1="2" x2="98" y2="98" stroke="currentColor" strokeWidth="3.5" vectorEffect="non-scaling-stroke" />
+                                  <line x1="98" y1="2" x2="2" y2="98" stroke="currentColor" strokeWidth="3.5" vectorEffect="non-scaling-stroke" />
+                                </svg>
+                              )}
+
+                              <div className="relative flex items-center justify-between gap-2 flex-wrap pb-1.5 border-b border-app/60">
                                 <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="font-bold text-app-main text-sm">
+                                  <span className={`${isDesk ? 'font-extrabold uppercase tracking-tight' : 'font-bold'} text-app-main text-sm`}>
                                     {sc.label || `Scenario ${idx + 1}`}
                                   </span>
+                                  {meta.grade && (
+                                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900">
+                                      {meta.grade}
+                                    </span>
+                                  )}
+                                  {isValid && (
+                                    <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded border bg-emerald-100 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700">
+                                      <Check className="w-3 h-3" />
+                                      Valid
+                                    </span>
+                                  )}
+                                  {isInvalid && (
+                                    <span
+                                      aria-label="Invalid"
+                                      className="text-[10px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700"
+                                    >
+                                      Invalid
+                                    </span>
+                                  )}
+                                  {isValid && (
+                                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded border bg-app-main text-app-main border-app">
+                                      {meta.executionStatus}
+                                    </span>
+                                  )}
+                                  {linkedTrades.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleTakeTradeForScenario(sc)}
+                                      className="text-[10px] font-semibold px-2 py-0.5 rounded border bg-emerald-pale text-emerald-theme border-emerald-500/30 hover:underline cursor-pointer"
+                                    >
+                                      {linkedTrades.length} linked {linkedTrades.length === 1 ? 'trade' : 'trades'}
+                                    </button>
+                                  )}
                                   {(sc.strategy || sc.strategySnapshot?.name) && (
                                     <span className="text-app-secondary">
                                       — {sc.strategy || sc.strategySnapshot?.name}
-                                    </span>
-                                  )}
-                                  {(sc.isInvalid || sc.status === 'Invalid') && (
-                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded border uppercase tracking-wider bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700">
-                                      Invalid
                                     </span>
                                   )}
                                 </div>
@@ -1397,38 +1594,40 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                               </div>
 
                               {sc.description && (
-                                <div className="text-app-main leading-relaxed">
+                                <div className="relative text-app-main leading-relaxed">
                                   <span className="font-semibold text-app-secondary">Description: </span>
                                   <span className="whitespace-pre-wrap">{sc.description}</span>
                                 </div>
                               )}
 
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-[11px]">
-                                {sc.entryConditions && (
-                                  <div className="p-2 rounded bg-app-main border border-app/60">
-                                    <span className="font-bold text-app-main block mb-0.5">
-                                      Entry Conditions:
-                                    </span>
-                                    <span className="text-app-secondary whitespace-pre-wrap">
-                                      {sc.entryConditions}
-                                    </span>
-                                  </div>
-                                )}
-                                {sc.invalidationConditions && (
-                                  <div className="p-2 rounded bg-app-main border border-app/60">
-                                    <span className="font-bold text-rose-600 dark:text-rose-400 block mb-0.5">
-                                      Invalidation Rules:
-                                    </span>
-                                    <span className="text-app-secondary whitespace-pre-wrap">
-                                      {sc.invalidationConditions}
-                                    </span>
-                                  </div>
-                                )}
-                              </div>
+                              {(sc.entryConditions || sc.invalidationConditions) && (
+                                <div className="relative grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-[11px]">
+                                  {sc.entryConditions && (
+                                    <div className="p-2 rounded bg-app-main border border-app/60">
+                                      <span className="font-bold text-app-main block mb-0.5">
+                                        Entry Conditions:
+                                      </span>
+                                      <span className="text-app-secondary whitespace-pre-wrap">
+                                        {sc.entryConditions}
+                                      </span>
+                                    </div>
+                                  )}
+                                  {sc.invalidationConditions && (
+                                    <div className="p-2 rounded bg-app-main border border-app/60">
+                                      <span className="font-bold text-rose-600 dark:text-rose-400 block mb-0.5">
+                                        Invalidation Rules:
+                                      </span>
+                                      <span className="text-app-secondary whitespace-pre-wrap">
+                                        {sc.invalidationConditions}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
 
                               {/* Setup chart screenshots */}
                               {secVis.scenariosAndTrades?.scenarioImages !== false && sc.images && sc.images.length > 0 && (
-                                <div className="pt-2 border-t border-app/60">
+                                <div className="relative pt-2 border-t border-app/60">
                                   <span className="text-[11px] font-semibold text-app-main block mb-1.5">
                                     Setup Charts ({sc.images.length}):
                                   </span>
@@ -1458,18 +1657,103 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                                 </div>
                               )}
 
-                              {/* Actions inside each scenario box: Take Trade, Copy into Live & Mark Invalid */}
-                              <div className="flex items-center justify-between pt-2 border-t border-app/60 flex-wrap gap-2">
+                              {/* Validity & Execution controls */}
+                              {onUpdateReport && (
+                                <div className="relative flex flex-wrap items-center gap-3 pt-2 border-t border-app/60">
+                                  <div className="flex items-center gap-1 flex-wrap">
+                                    <span className="text-[10px] font-semibold uppercase tracking-wider text-app-secondary mr-1">
+                                      Validity:
+                                    </span>
+                                    {(['Not reviewed', 'Valid', 'Invalid'] as ScenarioValidity[]).map((valOpt) => (
+                                      <button
+                                        key={valOpt}
+                                        type="button"
+                                        onClick={() => handleSetScenarioValidity(sc, valOpt)}
+                                        className={`px-2 py-1 min-h-[30px] text-[10px] font-semibold rounded border transition-colors cursor-pointer ${
+                                          meta.validity === valOpt
+                                            ? valOpt === 'Valid'
+                                              ? 'bg-emerald-600 text-white border-emerald-600'
+                                              : valOpt === 'Invalid'
+                                              ? 'bg-rose-600 text-white border-rose-600'
+                                              : 'bg-slate-700 text-white border-slate-700'
+                                            : 'bg-app-main text-app-secondary border-app hover:text-app-main'
+                                        }`}
+                                      >
+                                        {valOpt}
+                                      </button>
+                                    ))}
+                                  </div>
+
+                                  {isValid && (
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      <span className="text-[10px] font-semibold uppercase tracking-wider text-app-secondary mr-1">
+                                        Execution:
+                                      </span>
+                                      {(['Waiting', 'Taken', 'Missed'] as ScenarioExecution[]).map((execOpt) => (
+                                        <button
+                                          key={execOpt}
+                                          type="button"
+                                          onClick={() => handleSetScenarioExecution(sc, execOpt)}
+                                          className={`px-2 py-1 min-h-[30px] text-[10px] font-semibold rounded border transition-colors cursor-pointer ${
+                                            meta.executionStatus === execOpt
+                                              ? execOpt === 'Taken'
+                                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                                : execOpt === 'Missed'
+                                                ? 'bg-amber-600 text-white border-amber-600'
+                                                : 'bg-slate-700 text-white border-slate-700'
+                                              : 'bg-app-main text-app-secondary border-app hover:text-app-main'
+                                          }`}
+                                          title={execOpt === 'Taken' ? 'Requires completing Record Trade form' : undefined}
+                                        >
+                                          {execOpt}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {primaryLinkedTrade && meta.executionStatus === 'Taken' && (
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      <span className="text-[10px] font-semibold uppercase tracking-wider text-app-secondary mr-1">
+                                        Outcome:
+                                      </span>
+                                      {(['Open', 'Win', 'Loss', 'Break-even'] as TradeOutcome[]).map((outOpt) => (
+                                        <button
+                                          key={outOpt}
+                                          type="button"
+                                          disabled={quickOutcomeSavingId === primaryLinkedTrade.id}
+                                          onClick={() => handleQuickOutcome(primaryLinkedTrade, outOpt)}
+                                          className={`px-2 py-1 min-h-[30px] text-[10px] font-semibold rounded border transition-colors cursor-pointer disabled:opacity-50 ${
+                                            (primaryLinkedTrade.outcome || 'Open') === outOpt
+                                              ? outOpt === 'Win'
+                                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                                : outOpt === 'Loss'
+                                                ? 'bg-rose-600 text-white border-rose-600'
+                                                : outOpt === 'Break-even'
+                                                ? 'bg-amber-600 text-white border-amber-600'
+                                                : 'bg-slate-700 text-white border-slate-700'
+                                              : 'bg-app-main text-app-secondary border-app hover:text-app-main'
+                                          }`}
+                                        >
+                                          {outOpt}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              {/* Actions inside each scenario box: Record/View Trade, Copy into Live */}
+                              <div className="relative flex items-center justify-between pt-2 border-t border-app/60 flex-wrap gap-2">
                                 <div className="flex items-center gap-2 flex-wrap">
                                   <button
                                     type="button"
-                                    disabled={sc.isInvalid || sc.status === 'Invalid'}
+                                    disabled={isInvalid}
                                     onClick={() => handleTakeTradeForScenario(sc)}
                                     className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-semibold bg-emerald-theme hover:bg-emerald-theme-hover text-white rounded-md shadow-2xs transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                                    title={sc.isInvalid ? "Scenario is marked invalid. Restore scenario to take trade." : `Record a trade based on ${sc.label}`}
+                                    title={isInvalid ? 'Scenario is marked invalid. Change validity to record a trade.' : `Record or view trade for ${sc.label}`}
                                   >
                                     <TrendingUp className="w-3.5 h-3.5" />
-                                    <span>Take Trade</span>
+                                    <span>{linkedTrades.length > 0 ? 'View / Add Trade' : 'Take Trade'}</span>
                                   </button>
 
                                   <button
@@ -1498,59 +1782,20 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                                     <Activity className="w-3.5 h-3.5 text-emerald-theme" />
                                     <span>{copiedToLiveScenarioId === sc.id ? 'Copied into Live' : 'Copy into Live'}</span>
                                   </button>
-
-                                  {(sc.isInvalid || sc.status === 'Invalid') ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleToggleScenarioInvalid(sc)}
-                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-semibold bg-app-main text-emerald-theme hover:bg-emerald-pale rounded-md border border-emerald-500/30 transition-colors cursor-pointer"
-                                      title="Restore scenario to active eligible state"
-                                    >
-                                      <Check className="w-3.5 h-3.5" />
-                                      <span>Restore Scenario</span>
-                                    </button>
-                                  ) : invalidatingScenarioId === sc.id ? (
-                                    <div className="inline-flex items-center gap-1.5 p-1 bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-800 rounded-md text-xs">
-                                      <span className="text-rose-700 dark:text-rose-300 text-[11px] font-medium">Mark invalid?</span>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleToggleScenarioInvalid(sc)}
-                                        className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded font-bold text-[10px] cursor-pointer"
-                                      >
-                                        Yes
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setInvalidatingScenarioId(null)}
-                                        className="px-2 py-1 text-app-secondary hover:text-app-main text-[10px] cursor-pointer"
-                                      >
-                                        Cancel
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => setInvalidatingScenarioId(sc.id)}
-                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-md border border-rose-200 dark:border-rose-800/40 transition-colors cursor-pointer"
-                                      title="Mark this scenario as invalid"
-                                    >
-                                      <AlertCircle className="w-3.5 h-3.5" />
-                                      <span>Mark Invalid</span>
-                                    </button>
-                                  )}
                                 </div>
 
-                                {(sc.isInvalid || sc.status === 'Invalid') && (
+                                {isInvalid && (
                                   <span className="text-[11px] text-rose-600 dark:text-rose-400 font-medium italic">
-                                    Marked invalid — trade entry disabled
+                                    Marked invalid — new trade entry disabled{linkedTrades.length > 0 ? ' (recorded trades preserved)' : ''}
                                   </span>
                                 )}
                               </div>
                               {copyToLiveError && (
-                                <p className="text-[11px] text-rose-600 dark:text-rose-400 pt-1">{copyToLiveError}</p>
+                                <p className="relative text-[11px] text-rose-600 dark:text-rose-400 pt-1">{copyToLiveError}</p>
                               )}
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       ) : (
                         <p className="text-xs text-app-secondary italic">No planned scenarios recorded.</p>
@@ -1733,6 +1978,15 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                                     R:R: <strong className="text-app-main">{trd.riskReward}</strong>
                                   </span>
                                 )}
+                                {trd.realizedPnl && (
+                                  <span>
+                                    P&amp;L:{' '}
+                                    <strong className="text-app-main">
+                                      {trd.realizedPnl}
+                                      {trd.pnlCurrency ? ` ${trd.pnlCurrency}` : ''}
+                                    </strong>
+                                  </span>
+                                )}
                                 {trd.closedDate && (
                                   <span>
                                     Closed:{' '}
@@ -1891,6 +2145,159 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                     </div>
                   )}
 
+                  {/* 5B. OPTIONAL RETAIL STRATEGY OBSERVATIONS */}
+                  {secVis.notesAndLevels?.retailStrategy !== false &&
+                    report.retailStrategies &&
+                    report.retailStrategies.length > 0 && (
+                      <div className="space-y-3 border-t border-app/60 pt-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-app-main uppercase tracking-wider">
+                            RETAIL STRATEGY ({report.retailStrategies.length})
+                          </span>
+                        </div>
+                        <div className="space-y-2.5">
+                          {report.retailStrategies.map((entry) => {
+                            const retailImgUrl = entry.chartImageId ? imagesMap[entry.chartImageId] : undefined;
+                            const linkedScenario = entry.relatedScenarioId
+                              ? (report.scenarios || []).find((s) => s.id === entry.relatedScenarioId)
+                              : undefined;
+                            return (
+                              <div
+                                key={entry.id}
+                                className="p-3 rounded-lg border border-app bg-app-field space-y-2 text-xs"
+                              >
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-app-main border border-app text-app-secondary">
+                                      {entry.type === 'chart_pattern' ? 'Chart Pattern' : 'Indicator'}
+                                    </span>
+                                    <span className="text-[11px] font-mono font-semibold text-app-main">
+                                      {getTimeframeDisplayLabel(entry.timeframe)}
+                                    </span>
+                                    <span className="font-bold text-app-main">
+                                      {entry.title || 'Untitled Observation'}
+                                    </span>
+                                  </div>
+                                  {entry.interpretation && (
+                                    <span
+                                      className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                        entry.interpretation === 'Bullish'
+                                          ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                                          : entry.interpretation === 'Bearish'
+                                          ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700'
+                                          : 'bg-app-main text-app-secondary border-app'
+                                      }`}
+                                    >
+                                      {entry.interpretation}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-app-secondary">
+                                  {entry.type === 'chart_pattern' ? (
+                                    <>
+                                      {entry.necklineOrTrigger && (
+                                        <div>
+                                          <strong className="text-app-main">Neckline / Trigger:</strong> {entry.necklineOrTrigger}
+                                        </div>
+                                      )}
+                                      {entry.keyZoneOrBoundary && (
+                                        <div>
+                                          <strong className="text-app-main">Key Zone:</strong> {entry.keyZoneOrBoundary}
+                                        </div>
+                                      )}
+                                      {entry.breakoutStatus && (
+                                        <div>
+                                          <strong className="text-app-main">Breakout Status:</strong> {entry.breakoutStatus}
+                                        </div>
+                                      )}
+                                      {entry.volumeOrConfirmation && (
+                                        <div>
+                                          <strong className="text-app-main">Confirmation:</strong> {entry.volumeOrConfirmation}
+                                        </div>
+                                      )}
+                                      {entry.targetOrInvalidationNotes && (
+                                        <div className="sm:col-span-2">
+                                          <strong className="text-app-main">Target / Invalidation:</strong> {entry.targetOrInvalidationNotes}
+                                        </div>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <>
+                                      {entry.configuration && (
+                                        <div>
+                                          <strong className="text-app-main">Configuration:</strong> {entry.configuration}
+                                        </div>
+                                      )}
+                                      {entry.recordedValue && (
+                                        <div>
+                                          <strong className="text-app-main">Recorded Value:</strong> {entry.recordedValue}
+                                        </div>
+                                      )}
+                                      {entry.signalOrCondition && (
+                                        <div>
+                                          <strong className="text-app-main">Signal / Condition:</strong> {entry.signalOrCondition}
+                                        </div>
+                                      )}
+                                      {entry.observationTimestamp && (
+                                        <div>
+                                          <strong className="text-app-main">Observed At:</strong> {entry.observationTimestamp}
+                                        </div>
+                                      )}
+                                    </>
+                                  )}
+                                  {(entry.strategySnapshot?.name || linkedScenario) && (
+                                    <div className="sm:col-span-2">
+                                      {entry.strategySnapshot?.name && (
+                                        <span className="mr-3">
+                                          <strong className="text-app-main">Strategy:</strong> {entry.strategySnapshot.name}
+                                        </span>
+                                      )}
+                                      {linkedScenario && (
+                                        <span>
+                                          <strong className="text-app-main">Linked Scenario:</strong> {linkedScenario.label}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {entry.notes && (
+                                  <p className="text-xs text-app-main whitespace-pre-wrap leading-relaxed pt-1 border-t border-app/50">
+                                    {entry.notes}
+                                  </p>
+                                )}
+
+                                {retailImgUrl && (
+                                  <div className="pt-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setActiveViewerImage({
+                                          url: retailImgUrl,
+                                          title: `${entry.title || 'Retail Strategy'} (${getTimeframeDisplayLabel(entry.timeframe)})`,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-2 p-1.5 rounded border border-app bg-app-main hover:border-emerald-500 transition-colors cursor-pointer"
+                                    >
+                                      <img
+                                        src={retailImgUrl}
+                                        alt={entry.title || 'Retail strategy chart'}
+                                        className="w-24 h-14 object-cover rounded"
+                                      />
+                                      <span className="text-[11px] font-semibold text-emerald-theme pr-1">
+                                        View Chart
+                                      </span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                   {/* 6. OVERALL NOTES & TRADE IDEAS */}
                   {secVis.notesAndLevels?.overallNotes !== false && report.overallNotes && (
                     <div className="space-y-1.5 border-t border-app/60 pt-4">
@@ -1946,6 +2353,13 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
             initialTradeDraft={scenarioTradeDraft || initialTradeDraft}
             onTradeDraftChange={onTradeDraftChange}
             userId={user?.id}
+            scenarioView={activeScenarioView}
+            existingScenarioTradesCount={
+              editingTrade?.scenarioId
+                ? (report.trades || []).filter((t) => t.scenarioId === editingTrade.scenarioId).length
+                : 0
+            }
+            onAddAnotherTradeForScenario={handleAddAnotherTradeForScenario}
           />
         )}
 
@@ -1955,6 +2369,7 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
             onClose={() => setIsEditScenariosOpen(false)}
             scenarios={report.scenarios || []}
             userId={user?.id}
+            scenarioView={activeScenarioView}
             onSave={async (scns) => {
               if (onUpdateReport) {
                 await onUpdateReport({

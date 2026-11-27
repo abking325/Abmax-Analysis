@@ -1,24 +1,36 @@
 import {
   AnalysisData,
+  AppFeaturePreferences,
+  AppNotification,
   BackupData,
+  DailyDayMeta,
   DEFAULT_INSTRUMENTS_CONFIG,
   DEFAULT_JOURNAL_VISIBILITY_CONFIG,
   DEFAULT_PERFORMANCE_VISIBILITY_CONFIG,
   DEFAULT_REPORT_PRESENTATION,
   DEFAULT_REPORT_VISIBILITY,
+  FinalReviewSnapshot,
   ImageAttachment,
+  ImportBatchProvenance,
   InstrumentsConfig,
   JournalEntry,
   JournalVisibilityConfig,
+  LiveDailyArchive,
   LiveWorkspaceData,
   PerformanceVisibilityConfig,
+  PriceAlertRule,
   ReportPresentationConfig,
+  ReviewAmendment,
+  ReviewDraftRecord,
+  ReviewPeriodType,
   SavedReport,
   SavedTemplate,
   TradingStrategy,
   WorkspaceVisibilityConfig,
+  createDefaultAppFeaturePreferences,
   createEmptyLiveInstrumentState,
   createInitialLiveWorkspace,
+  normalizeAppFeaturePreferences,
   normalizeInstrumentsConfig,
   normalizeJournalVisibilityConfig,
   normalizePerformanceVisibilityConfig,
@@ -27,7 +39,7 @@ import {
 } from '../types/journal';
 
 const DB_NAME = 'abmax_analysis_db';
-const DB_VERSION = 5; // Version 5 adds live_workspace store
+const DB_VERSION = 7; // Version 7 adds import_batches provenance store
 
 interface DBStores {
   reports: SavedReport;
@@ -39,6 +51,13 @@ interface DBStores {
   journal_draft: { id: string; data: Partial<JournalEntry> | Partial<TradingStrategy> };
   strategies: TradingStrategy;
   live_workspace: LiveWorkspaceData;
+  alert_rules: PriceAlertRule;
+  app_notifications: AppNotification;
+  live_daily_archives: LiveDailyArchive;
+  final_reviews: FinalReviewSnapshot;
+  review_amendments: ReviewAmendment;
+  daily_day_meta: DailyDayMeta;
+  import_batches: ImportBatchProvenance;
 }
 
 let cachedDB: IDBDatabase | null = null;
@@ -130,6 +149,48 @@ function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('live_workspace')) {
         const liveStore = db.createObjectStore('live_workspace', { keyPath: 'id' });
         liveStore.createIndex('ownerScope', 'ownerScope', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('alert_rules')) {
+        const alertStore = db.createObjectStore('alert_rules', { keyPath: 'id' });
+        alertStore.createIndex('ownerScope', 'ownerScope', { unique: false });
+        alertStore.createIndex('pair', 'pair', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('app_notifications')) {
+        const notifStore = db.createObjectStore('app_notifications', { keyPath: 'id' });
+        notifStore.createIndex('ownerScope', 'ownerScope', { unique: false });
+        notifStore.createIndex('createdAt', 'createdAt', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('live_daily_archives')) {
+        const archStore = db.createObjectStore('live_daily_archives', { keyPath: 'id' });
+        archStore.createIndex('ownerScope', 'ownerScope', { unique: false });
+        archStore.createIndex('sessionDate', 'sessionDate', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('final_reviews')) {
+        const revStore = db.createObjectStore('final_reviews', { keyPath: 'id' });
+        revStore.createIndex('ownerScope', 'ownerScope', { unique: false });
+        revStore.createIndex('periodKey', 'periodKey', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('review_amendments')) {
+        const amdStore = db.createObjectStore('review_amendments', { keyPath: 'id' });
+        amdStore.createIndex('ownerScope', 'ownerScope', { unique: false });
+        amdStore.createIndex('parentReviewId', 'parentReviewId', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('daily_day_meta')) {
+        const metaStore = db.createObjectStore('daily_day_meta', { keyPath: 'id' });
+        metaStore.createIndex('ownerScope', 'ownerScope', { unique: false });
+        metaStore.createIndex('date', 'date', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains('import_batches')) {
+        const impStore = db.createObjectStore('import_batches', { keyPath: 'id' });
+        impStore.createIndex('ownerScope', 'ownerScope', { unique: false });
+        impStore.createIndex('fingerprintSha256', 'fingerprintSha256', { unique: false });
       }
     };
 
@@ -837,6 +898,68 @@ export async function getAllScopedInstrumentsConfigs(): Promise<Record<string, I
   }
 }
 
+/* ================= FEATURE & DISPLAY PREFERENCES (SCOPED) ================= */
+
+export function getFeaturePreferencesKey(accountId?: string | null): string {
+  return `feature_prefs_${normalizeAccountScope(accountId)}`;
+}
+
+export async function getUserFeaturePreferences(accountId?: string | null): Promise<AppFeaturePreferences> {
+  try {
+    const key = getFeaturePreferencesKey(accountId);
+    const rec = await runTransaction<{ key: string; value: Partial<AppFeaturePreferences> } | undefined>(
+      'preferences',
+      'readonly',
+      (store) => store.get(key)
+    );
+    return rec?.value
+      ? normalizeAppFeaturePreferences(rec.value)
+      : createDefaultAppFeaturePreferences();
+  } catch {
+    return createDefaultAppFeaturePreferences();
+  }
+}
+
+export async function saveUserFeaturePreferences(
+  prefs: Partial<AppFeaturePreferences>,
+  accountId?: string | null
+): Promise<AppFeaturePreferences> {
+  const key = getFeaturePreferencesKey(accountId);
+  const existing = await getUserFeaturePreferences(accountId);
+  const merged: AppFeaturePreferences = {
+    ...normalizeAppFeaturePreferences({ ...existing, ...prefs }),
+    updatedAt: Date.now(),
+  };
+  await runTransaction('preferences', 'readwrite', (store) =>
+    store.put({ key, value: safeClone(merged) })
+  );
+  return merged;
+}
+
+export async function getAllScopedFeaturePreferences(): Promise<Record<string, AppFeaturePreferences>> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve) => {
+      const tx = db.transaction('preferences', 'readonly');
+      const store = tx.objectStore('preferences');
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const result: Record<string, AppFeaturePreferences> = {};
+        for (const rec of req.result || []) {
+          if (typeof rec?.key === 'string' && rec.key.startsWith('feature_prefs_')) {
+            const scope = rec.key.replace('feature_prefs_', '');
+            result[scope] = normalizeAppFeaturePreferences(rec.value);
+          }
+        }
+        resolve(result);
+      };
+      req.onerror = () => resolve({});
+    });
+  } catch {
+    return {};
+  }
+}
+
 /* ================= ACCOUNT RESET EPOCH & SCOPED WIPE ================= */
 
 export function getAccountResetEpochKey(accountId?: string | null): string {
@@ -889,6 +1012,11 @@ function collectReferencedImageIdsFromAnalysis(item: Partial<AnalysisData> | nul
   for (const trd of item.trades || []) {
     for (const img of trd.images || []) {
       if (img?.id) out.add(img.id);
+    }
+  }
+  for (const rs of item.retailStrategies || []) {
+    if (rs?.chartImageId && !rs.chartImageId.includes('/')) {
+      out.add(rs.chartImageId);
     }
   }
 }
@@ -1165,17 +1293,66 @@ export async function clearLocalAccountDataForReset(
     });
   }
 
+  // Clear scoped v6/v7 stores
+  const scopedStores: Array<keyof DBStores> = [
+    'alert_rules',
+    'app_notifications',
+    'live_daily_archives',
+    'final_reviews',
+    'review_amendments',
+    'daily_day_meta',
+    'import_batches',
+  ];
+  for (const storeName of scopedStores) {
+    if (!db.objectStoreNames.contains(storeName)) continue;
+    try {
+      const allRecords = await runTransaction<any[]>(storeName, 'readonly', (s) => s.getAll());
+      const idsToDelete = (allRecords || [])
+        .filter((rec) => normalizeAccountScope(rec?.ownerScope) === targetScope)
+        .map((rec) => rec.id)
+        .filter(Boolean);
+      if (idsToDelete.length > 0) {
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        for (const id of idsToDelete) store.delete(id);
+        await new Promise<void>((res, rej) => {
+          tx.oncomplete = () => res();
+          tx.onerror = () => rej(tx.error);
+        });
+      }
+    } catch {
+      // Ignore individual store wipe failure
+    }
+  }
+
   // Clear active user's pending sync queue, deletion tombstones, scoped instrument & visibility preferences,
-  // and record the new authoritative reset epoch (while preserving foreign accounts' preferences/epochs)
+  // scoped review drafts, and record the new authoritative reset epoch (while preserving foreign accounts' preferences/epochs/drafts)
+  let reviewDraftKeysToDelete: string[] = [];
+  try {
+    const allPrefs = await runTransaction<Array<{ key: string; value: unknown }>>('preferences', 'readonly', (s) =>
+      s.getAll()
+    );
+    const prefix = `review_draft::${targetScope}::`;
+    reviewDraftKeysToDelete = (allPrefs || [])
+      .map((rec) => rec?.key)
+      .filter((k): k is string => typeof k === 'string' && k.startsWith(prefix));
+  } catch {
+    reviewDraftKeysToDelete = [];
+  }
+
   const prefTx = db.transaction('preferences', 'readwrite');
   const prefStore = prefTx.objectStore('preferences');
   prefStore.delete('pending_cloud_queue');
   prefStore.delete('deleted_report_ids');
   prefStore.delete(getInstrumentsPreferenceKey(targetScope));
+  prefStore.delete(getFeaturePreferencesKey(targetScope));
   prefStore.delete('workspace_visibility');
   prefStore.delete('journal_visibility');
   prefStore.delete('performance_visibility');
   prefStore.delete('report_presentation_config');
+  for (const rdk of reviewDraftKeysToDelete) {
+    prefStore.delete(rdk);
+  }
   if (typeof newResetEpoch === 'number' && Number.isFinite(newResetEpoch) && newResetEpoch > 0) {
     prefStore.put({ key: getAccountResetEpochKey(targetScope), value: newResetEpoch });
   }
@@ -1721,6 +1898,423 @@ export async function getAllLiveWorkspaces(): Promise<LiveWorkspaceData[]> {
   }
 }
 
+/* ================= PRICE ALERT RULES (SCOPED LOCAL-ONLY) ================= */
+
+export async function getAllPriceAlertRules(): Promise<PriceAlertRule[]> {
+  try {
+    const all = await runTransaction<PriceAlertRule[]>('alert_rules', 'readonly', (store) => store.getAll());
+    return (all || []).map((r) => safeClone(r)).sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
+  } catch {
+    return [];
+  }
+}
+
+export async function getPriceAlertRules(accountId?: string | null): Promise<PriceAlertRule[]> {
+  const scope = normalizeAccountScope(accountId);
+  const all = await getAllPriceAlertRules();
+  return all.filter((r) => normalizeAccountScope(r.ownerScope) === scope);
+}
+
+export async function savePriceAlertRule(
+  rule: PriceAlertRule,
+  accountId?: string | null
+): Promise<PriceAlertRule> {
+  const scope = normalizeAccountScope(accountId ?? rule.ownerScope);
+  const now = Date.now();
+  const normalized: PriceAlertRule = safeClone({
+    ...rule,
+    ownerScope: scope,
+    createdAt: rule.createdAt || now,
+    updatedAt: now,
+  });
+  await runTransaction('alert_rules', 'readwrite', (store) => store.put(normalized));
+  return normalized;
+}
+
+export async function deletePriceAlertRule(id: string): Promise<void> {
+  if (!id) return;
+  await runTransaction('alert_rules', 'readwrite', (store) => store.delete(id));
+}
+
+/* ================= IN-APP NOTIFICATIONS (SCOPED LOCAL-ONLY) ================= */
+
+export async function getAllAppNotifications(): Promise<AppNotification[]> {
+  try {
+    const all = await runTransaction<AppNotification[]>('app_notifications', 'readonly', (store) => store.getAll());
+    return (all || []).map((n) => safeClone(n)).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  } catch {
+    return [];
+  }
+}
+
+export async function getAppNotifications(accountId?: string | null): Promise<AppNotification[]> {
+  const scope = normalizeAccountScope(accountId);
+  const all = await getAllAppNotifications();
+  return all.filter((n) => normalizeAccountScope(n.ownerScope) === scope);
+}
+
+export async function saveAppNotification(
+  notification: AppNotification,
+  accountId?: string | null
+): Promise<AppNotification> {
+  const scope = normalizeAccountScope(accountId ?? notification.ownerScope);
+  const existingAll = await getAppNotifications(scope);
+  if (notification.dedupeKey) {
+    const duplicate = existingAll.find((n) => n.dedupeKey && n.dedupeKey === notification.dedupeKey);
+    if (duplicate) {
+      return duplicate;
+    }
+  }
+  const normalized: AppNotification = safeClone({
+    ...notification,
+    ownerScope: scope,
+    createdAt: notification.createdAt || Date.now(),
+  });
+  await runTransaction('app_notifications', 'readwrite', (store) => store.put(normalized));
+  return normalized;
+}
+
+export async function updateAppNotification(notification: AppNotification): Promise<AppNotification> {
+  const normalized = safeClone(notification);
+  await runTransaction('app_notifications', 'readwrite', (store) => store.put(normalized));
+  return normalized;
+}
+
+export async function markNotificationRead(id: string, read = true): Promise<void> {
+  try {
+    const existing = await runTransaction<AppNotification | undefined>('app_notifications', 'readonly', (store) =>
+      store.get(id)
+    );
+    if (!existing) return;
+    await runTransaction('app_notifications', 'readwrite', (store) =>
+      store.put({ ...existing, read })
+    );
+  } catch {
+    // Ignore
+  }
+}
+
+export async function markAllNotificationsRead(accountId?: string | null): Promise<void> {
+  const list = await getAppNotifications(accountId);
+  const db = await openDB();
+  if (!db.objectStoreNames.contains('app_notifications')) return;
+  const tx = db.transaction('app_notifications', 'readwrite');
+  const store = tx.objectStore('app_notifications');
+  for (const item of list) {
+    if (!item.read) {
+      store.put({ ...item, read: true });
+    }
+  }
+  await new Promise<void>((res, rej) => {
+    tx.oncomplete = () => res();
+    tx.onerror = () => rej(tx.error);
+  });
+}
+
+export async function clearAppNotifications(accountId?: string | null): Promise<void> {
+  const list = await getAppNotifications(accountId);
+  const db = await openDB();
+  if (!db.objectStoreNames.contains('app_notifications')) return;
+  const tx = db.transaction('app_notifications', 'readwrite');
+  const store = tx.objectStore('app_notifications');
+  for (const item of list) {
+    store.delete(item.id);
+  }
+  await new Promise<void>((res, rej) => {
+    tx.oncomplete = () => res();
+    tx.onerror = () => rej(tx.error);
+  });
+}
+
+/* ================= LIVE DAILY ARCHIVES (SCOPED LOCAL-ONLY) ================= */
+
+export async function getAllLiveDailyArchives(): Promise<LiveDailyArchive[]> {
+  try {
+    const all = await runTransaction<LiveDailyArchive[]>('live_daily_archives', 'readonly', (store) => store.getAll());
+    return (all || []).map((a) => safeClone(a)).sort((a, b) => (b.sessionDate || '').localeCompare(a.sessionDate || '') || b.archivedAt - a.archivedAt);
+  } catch {
+    return [];
+  }
+}
+
+export async function getLiveDailyArchives(accountId?: string | null): Promise<LiveDailyArchive[]> {
+  const scope = normalizeAccountScope(accountId);
+  const all = await getAllLiveDailyArchives();
+  return all.filter((a) => normalizeAccountScope(a.ownerScope) === scope);
+}
+
+export async function saveLiveDailyArchive(
+  archive: LiveDailyArchive,
+  accountId?: string | null
+): Promise<LiveDailyArchive> {
+  const scope = normalizeAccountScope(accountId ?? archive.ownerScope);
+  const payload: LiveDailyArchive = safeClone({
+    ...archive,
+    ownerScope: scope,
+    archivedAt: archive.archivedAt || Date.now(),
+  });
+  await runTransaction('live_daily_archives', 'readwrite', (store) => store.put(payload));
+  return payload;
+}
+
+/* ================= DAILY DAY METADATA (SCOPED LOCAL-ONLY) ================= */
+
+export async function getAllDailyDayMetas(accountId?: string | null): Promise<DailyDayMeta[]> {
+  try {
+    const all = await runTransaction<DailyDayMeta[]>('daily_day_meta', 'readonly', (store) => store.getAll());
+    const cloned = (all || []).map((m) => safeClone(m));
+    if (accountId === undefined) return cloned;
+    const scope = normalizeAccountScope(accountId);
+    return cloned.filter((m) => normalizeAccountScope(m.ownerScope) === scope);
+  } catch {
+    return [];
+  }
+}
+
+export async function getDailyDayMeta(date: string, accountId?: string | null): Promise<DailyDayMeta | null> {
+  const scope = normalizeAccountScope(accountId);
+  const id = `${scope}_${date}`;
+  try {
+    const rec = await runTransaction<DailyDayMeta | undefined>('daily_day_meta', 'readonly', (store) => store.get(id));
+    return rec ? safeClone(rec) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveDailyDayMeta(
+  meta: Omit<DailyDayMeta, 'id' | 'ownerScope' | 'updatedAt'>,
+  accountId?: string | null
+): Promise<DailyDayMeta> {
+  const scope = normalizeAccountScope(accountId);
+  const payload: DailyDayMeta = safeClone({
+    ...meta,
+    id: `${scope}_${meta.date}`,
+    ownerScope: scope,
+    updatedAt: Date.now(),
+  });
+  await runTransaction('daily_day_meta', 'readwrite', (store) => store.put(payload));
+  return payload;
+}
+
+/* ================= IMMUTABLE FINAL REVIEWS & AMENDMENTS (SCOPED LOCAL-ONLY) ================= */
+
+export async function getAllFinalReviews(): Promise<FinalReviewSnapshot[]> {
+  try {
+    const all = await runTransaction<FinalReviewSnapshot[]>('final_reviews', 'readonly', (store) => store.getAll());
+    return (all || []).map((r) => safeClone(r)).sort((a, b) => (b.finalizedAt || 0) - (a.finalizedAt || 0));
+  } catch {
+    return [];
+  }
+}
+
+export async function getFinalReviews(accountId?: string | null): Promise<FinalReviewSnapshot[]> {
+  const scope = normalizeAccountScope(accountId);
+  const all = await getAllFinalReviews();
+  return all.filter((r) => normalizeAccountScope(r.ownerScope) === scope);
+}
+
+export async function getFinalReviewForPeriod(
+  periodType: ReviewPeriodType,
+  periodKey: string,
+  accountId?: string | null
+): Promise<FinalReviewSnapshot | null> {
+  const list = await getFinalReviews(accountId);
+  return list.find((r) => r.periodType === periodType && r.periodKey === periodKey) || null;
+}
+
+export async function saveFinalReviewSnapshot(
+  snapshot: FinalReviewSnapshot,
+  accountId?: string | null
+): Promise<FinalReviewSnapshot> {
+  const scope = normalizeAccountScope(accountId ?? snapshot.ownerScope);
+  const existingByPeriod = await getFinalReviewForPeriod(snapshot.periodType, snapshot.periodKey, scope);
+  if (existingByPeriod) {
+    throw new Error(`Finalized ${snapshot.periodType} review for ${snapshot.periodKey} is immutable and cannot be overwritten.`);
+  }
+  const existingById = await runTransaction<FinalReviewSnapshot | undefined>('final_reviews', 'readonly', (store) =>
+    store.get(snapshot.id)
+  );
+  if (existingById) {
+    throw new Error(`Finalized review ${snapshot.id} is immutable and cannot be modified.`);
+  }
+  const payload: FinalReviewSnapshot = safeClone({
+    ...snapshot,
+    ownerScope: scope,
+    immutable: true,
+    finalizedAt: snapshot.finalizedAt || Date.now(),
+  });
+  await runTransaction('final_reviews', 'readwrite', (store) => store.put(payload));
+  return payload;
+}
+
+export async function getAllReviewAmendments(accountId?: string | null): Promise<ReviewAmendment[]> {
+  try {
+    const all = await runTransaction<ReviewAmendment[]>('review_amendments', 'readonly', (store) => store.getAll());
+    const sorted = (all || []).map((a) => safeClone(a)).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    if (accountId === undefined) return sorted;
+    const scope = normalizeAccountScope(accountId);
+    return sorted.filter((a) => normalizeAccountScope(a.ownerScope) === scope);
+  } catch {
+    return [];
+  }
+}
+
+export async function getReviewAmendments(
+  parentReviewId: string,
+  accountId?: string | null
+): Promise<ReviewAmendment[]> {
+  const all = await getAllReviewAmendments(accountId);
+  return all.filter((a) => a.parentReviewId === parentReviewId);
+}
+
+export async function saveReviewAmendment(
+  amendment: ReviewAmendment,
+  accountId?: string | null
+): Promise<ReviewAmendment> {
+  const scope = normalizeAccountScope(accountId ?? amendment.ownerScope);
+  const payload: ReviewAmendment = safeClone({
+    ...amendment,
+    ownerScope: scope,
+    createdAt: amendment.createdAt || Date.now(),
+  });
+  await runTransaction('review_amendments', 'readwrite', (store) => store.put(payload));
+  return payload;
+}
+
+/* ================= RECOVERABLE REVIEW DRAFTS (SCOPED LOCAL-ONLY) ================= */
+
+export function getReviewDraftKey(
+  periodType: ReviewPeriodType,
+  periodKey: string,
+  accountId?: string | null
+): string {
+  const scope = normalizeAccountScope(accountId);
+  return `review_draft::${scope}::${periodType}::${periodKey}`;
+}
+
+export async function getReviewDraft(
+  periodType: ReviewPeriodType,
+  periodKey: string,
+  accountId?: string | null
+): Promise<ReviewDraftRecord | null> {
+  try {
+    const key = getReviewDraftKey(periodType, periodKey, accountId);
+    const rec = await runTransaction<{ key: string; value: ReviewDraftRecord } | undefined>(
+      'preferences',
+      'readonly',
+      (store) => store.get(key)
+    );
+    return rec?.value ? safeClone(rec.value) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveReviewDraft(
+  draft: Omit<ReviewDraftRecord, 'id' | 'ownerScope' | 'updatedAt'>,
+  accountId?: string | null
+): Promise<ReviewDraftRecord> {
+  const scope = normalizeAccountScope(accountId);
+  const id = getReviewDraftKey(draft.periodType, draft.periodKey, scope);
+  const payload: ReviewDraftRecord = safeClone({
+    ...draft,
+    id,
+    ownerScope: scope,
+    updatedAt: Date.now(),
+  });
+  await runTransaction('preferences', 'readwrite', (store) =>
+    store.put({ key: id, value: payload })
+  );
+  return payload;
+}
+
+export async function deleteReviewDraft(
+  periodType: ReviewPeriodType,
+  periodKey: string,
+  accountId?: string | null
+): Promise<void> {
+  try {
+    const key = getReviewDraftKey(periodType, periodKey, accountId);
+    await runTransaction('preferences', 'readwrite', (store) => store.delete(key));
+  } catch {
+    // Ignore
+  }
+}
+
+export async function getAllReviewDrafts(accountId?: string | null): Promise<ReviewDraftRecord[]> {
+  try {
+    const all = await runTransaction<Array<{ key: string; value: ReviewDraftRecord }>>(
+      'preferences',
+      'readonly',
+      (store) => store.getAll()
+    );
+    const list: ReviewDraftRecord[] = [];
+    const filterByScope = accountId !== undefined;
+    const targetScope = filterByScope ? normalizeAccountScope(accountId) : null;
+    for (const rec of all || []) {
+      if (typeof rec?.key === 'string' && rec.key.startsWith('review_draft::') && rec.value) {
+        const draft = safeClone(rec.value);
+        if (!filterByScope || normalizeAccountScope(draft.ownerScope) === targetScope) {
+          list.push(draft);
+        }
+      }
+    }
+    return list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  } catch {
+    return [];
+  }
+}
+
+/* ================= DOCUMENT IMPORT PROVENANCE (SCOPED) ================= */
+
+export async function getAllImportBatches(): Promise<ImportBatchProvenance[]> {
+  try {
+    const db = await openDB();
+    if (!db.objectStoreNames.contains('import_batches')) return [];
+    const all = await runTransaction<ImportBatchProvenance[]>('import_batches', 'readonly', (store) =>
+      store.getAll()
+    );
+    return (all || [])
+      .map((b) => safeClone(b))
+      .sort((a, b) => (b.importedAt || 0) - (a.importedAt || 0));
+  } catch {
+    return [];
+  }
+}
+
+export async function getImportBatchesByOwner(
+  accountId?: string | null
+): Promise<ImportBatchProvenance[]> {
+  const scope = normalizeAccountScope(accountId);
+  const all = await getAllImportBatches();
+  return all.filter((b) => normalizeAccountScope(b.ownerScope) === scope);
+}
+
+export async function saveImportBatch(
+  batch: ImportBatchProvenance,
+  accountId?: string | null
+): Promise<ImportBatchProvenance> {
+  const scope = normalizeAccountScope(accountId ?? batch.ownerScope);
+  const payload: ImportBatchProvenance = safeClone({
+    ...batch,
+    ownerScope: scope,
+    importedAt: batch.importedAt || Date.now(),
+  });
+  await runTransaction('import_batches', 'readwrite', (store) => store.put(payload));
+  return payload;
+}
+
+export async function findImportBatchByFingerprint(
+  fingerprint: string,
+  accountId?: string | null
+): Promise<ImportBatchProvenance | null> {
+  const clean = (fingerprint || '').trim();
+  if (!clean) return null;
+  const scoped = await getImportBatchesByOwner(accountId);
+  return scoped.find((b) => b.fingerprintSha256 === clean) || null;
+}
+
 /* ================= BACKUP & RESTORE ================= */
 
 export function getLastBackupMetadata(): { timestamp: number | null; status: string | null } {
@@ -1757,6 +2351,16 @@ export async function createFullBackup(accountId?: string | null): Promise<Backu
     performanceVisibilityConfig,
     instrumentsConfig,
     scopedInstrumentsConfigs,
+    featurePreferences,
+    scopedFeaturePreferences,
+    alertRules,
+    appNotifications,
+    liveDailyArchives,
+    finalReviews,
+    reviewAmendments,
+    reviewDrafts,
+    dailyDayMeta,
+    importBatches,
   ] = await Promise.all([
     getAllReports(),
     getAllTemplates(),
@@ -1774,6 +2378,16 @@ export async function createFullBackup(accountId?: string | null): Promise<Backu
     getUserPerformanceVisibilityConfig(),
     getUserInstrumentsConfig(accountId),
     getAllScopedInstrumentsConfigs(),
+    getUserFeaturePreferences(accountId),
+    getAllScopedFeaturePreferences(),
+    getAllPriceAlertRules(),
+    getAllAppNotifications(),
+    getAllLiveDailyArchives(),
+    getAllFinalReviews(),
+    getAllReviewAmendments(),
+    getAllReviewDrafts(),
+    getAllDailyDayMetas(),
+    getAllImportBatches(),
   ]);
 
   const rawTheme =
@@ -1844,7 +2458,7 @@ export async function createFullBackup(accountId?: string | null): Promise<Backu
   ]);
 
   const backup: BackupData = {
-    version: 5,
+    version: 7,
     exportedAt: new Date().toISOString(),
     app: 'ABMAX_ANALYSIS',
     reports,
@@ -1861,6 +2475,16 @@ export async function createFullBackup(accountId?: string | null): Promise<Backu
     scopedStrategyDrafts: scopedDrafts.scopedStrategyDrafts,
     scopedInstrumentsConfigs:
       Object.keys(scopedInstrumentsConfigs).length > 0 ? scopedInstrumentsConfigs : undefined,
+    scopedFeaturePreferences:
+      Object.keys(scopedFeaturePreferences).length > 0 ? scopedFeaturePreferences : undefined,
+    alertRules: alertRules.length > 0 ? alertRules : undefined,
+    appNotifications: appNotifications.length > 0 ? appNotifications : undefined,
+    liveDailyArchives: liveDailyArchives.length > 0 ? liveDailyArchives : undefined,
+    finalReviews: finalReviews.length > 0 ? finalReviews : undefined,
+    reviewAmendments: reviewAmendments.length > 0 ? reviewAmendments : undefined,
+    reviewDrafts: reviewDrafts.length > 0 ? reviewDrafts : undefined,
+    dailyDayMeta: dailyDayMeta.length > 0 ? dailyDayMeta : undefined,
+    importBatches: importBatches.length > 0 ? importBatches : undefined,
     ownership: {
       exportedByAccountId: normalizeAccountScope(accountId),
       totalJournalEntries: normalizedJournalEntries.length,
@@ -1878,6 +2502,7 @@ export async function createFullBackup(accountId?: string | null): Promise<Backu
       journalVisibilityConfig: journalVisibilityConfig || undefined,
       performanceVisibilityConfig: performanceVisibilityConfig || undefined,
       instrumentsConfig,
+      featurePreferences,
     },
     workingSessions,
   };
@@ -2383,6 +3008,86 @@ export async function restoreBackup(
       const existingCfg = await getUserInstrumentsConfig(destScope);
       await saveUserInstrumentsConfig(
         mergeInstrumentConfigs(existingCfg, backup.preferences.instrumentsConfig),
+        destScope
+      );
+    }
+  }
+
+  // Restore scoped feature preferences (v6)
+  if (backup.scopedFeaturePreferences && Object.keys(backup.scopedFeaturePreferences).length > 0) {
+    for (const [scope, prefs] of Object.entries(backup.scopedFeaturePreferences)) {
+      if (!prefs) continue;
+      const normalizedScope = normalizeAccountScope(scope);
+      if (ownershipMode === 'skip' && normalizedScope !== targetScope) continue;
+      const destScope = ownershipMode === 'claim' ? targetScope : normalizedScope;
+      await saveUserFeaturePreferences(prefs, destScope);
+    }
+  } else if (backup.preferences?.featurePreferences) {
+    await saveUserFeaturePreferences(backup.preferences.featurePreferences, targetScope);
+  }
+
+  // Restore v6 scoped stores idempotently by ID, honoring ownershipMode
+  const restoreScopedRecords = async <T extends { id: string; ownerScope?: string }>(
+    storeName: keyof DBStores,
+    incoming: T[] | undefined,
+    protectExisting = false
+  ) => {
+    if (!incoming || incoming.length === 0 || !db.objectStoreNames.contains(storeName)) return;
+    const existingList = await runTransaction<T[]>(storeName, 'readonly', (s) => s.getAll());
+    const existingIds = new Set((existingList || []).map((item) => item.id));
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    for (const rec of incoming) {
+      if (!rec?.id) continue;
+      if (protectExisting && existingIds.has(rec.id)) continue;
+      const srcScope = normalizeAccountScope(rec.ownerScope);
+      if (ownershipMode === 'skip' && srcScope !== targetScope) continue;
+      const destScope = ownershipMode === 'claim' ? targetScope : srcScope;
+      store.put(safeClone({ ...rec, ownerScope: destScope }));
+    }
+    await new Promise<void>((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+  };
+
+  await restoreScopedRecords('alert_rules', backup.alertRules, true);
+  await restoreScopedRecords('app_notifications', backup.appNotifications, true);
+  await restoreScopedRecords('live_daily_archives', backup.liveDailyArchives, true);
+  // Finalized reviews & amendments are strictly immutable once finalized
+  await restoreScopedRecords('final_reviews', backup.finalReviews, true);
+  await restoreScopedRecords('review_amendments', backup.reviewAmendments, true);
+  await restoreScopedRecords('daily_day_meta', backup.dailyDayMeta, true);
+  await restoreScopedRecords('import_batches', backup.importBatches, true);
+
+  if (backup.reviewDrafts && backup.reviewDrafts.length > 0) {
+    for (const rd of backup.reviewDrafts) {
+      if (!rd?.periodType || !rd?.periodKey) continue;
+      const srcScope = normalizeAccountScope(rd.ownerScope);
+      if (ownershipMode === 'skip' && srcScope !== targetScope) continue;
+      const destScope = ownershipMode === 'claim' ? targetScope : srcScope;
+      if (!options.overwriteDrafts) {
+        const existing = await getReviewDraft(rd.periodType, rd.periodKey, destScope);
+        if (existing) continue;
+      }
+      await saveReviewDraft(
+        {
+          periodType: rd.periodType,
+          periodKey: rd.periodKey,
+          timezone: rd.timezone,
+          assessmentPreset: rd.assessmentPreset,
+          customAssessment: rd.customAssessment,
+          analysisQuality: rd.analysisQuality,
+          executionQuality: rd.executionQuality,
+          reasonForNoTrade: rd.reasonForNoTrade,
+          noTradeReflection: rd.noTradeReflection,
+          lessons: rd.lessons,
+          whatToRepeat: rd.whatToRepeat,
+          whatToChange: rd.whatToChange,
+          overallNote: rd.overallNote,
+          includesPrivateNotes: rd.includesPrivateNotes,
+          individualAssessments: rd.individualAssessments || {},
+        },
         destScope
       );
     }

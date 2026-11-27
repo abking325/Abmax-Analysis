@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Bell,
   BellOff,
+  BookOpen,
   Calendar,
   Check,
   CheckCircle2,
@@ -29,13 +30,16 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  ALL_TIMEFRAME_ORDER,
   DEFAULT_INSTRUMENTS_CONFIG,
   getEnabledInstrumentSymbols,
+  getTimeframeDisplayLabel,
   InstrumentsConfig,
   JournalEntry,
   JournalLaunchContext,
   LIVE_SCENARIO_STATUSES,
   LiveConfirmationTimeframe,
+  LiveDailyArchive,
   LiveEventItem,
   LiveInstrumentState,
   LiveLevelZone,
@@ -44,15 +48,19 @@ import {
   LiveWatchScenario,
   LiveWorkspaceData,
   PlannedScenario,
+  PriceAlertRule,
   RecordedTrade,
   SavedReport,
   TimeframeId,
   TradingPair,
+  createDefaultAppFeaturePreferences,
   createEmptyLiveInstrumentState,
   createInitialLiveWorkspace,
+  normalizeScenarioMeta,
 } from '../types/journal';
 import {
   getLiveWorkspace,
+  normalizeAccountScope,
   resetLiveInstrument,
   resetLiveWorkspace,
   saveLiveWorkspace,
@@ -63,13 +71,20 @@ import {
   fetchPublicQuoteForPair,
   isQuoteStale,
 } from '../services/liveMarketService';
+import { useOptionalMonitoring } from '../context/MonitoringContext';
+import { PriceAlertModal } from './PriceAlertModal';
 import { StrategySelector } from './StrategySelector';
 import { TakeTradeModal } from './TakeTradeModal';
-import { deepClone, formatDateInTimezone, formatTimeInTimezone } from '../utils/analysisUtils';
+import {
+  deepClone,
+  formatDateInTimezone,
+  formatTimeInTimezone,
+  sortScenariosByPreference,
+} from '../utils/analysisUtils';
 import { registerBackHandler } from '../utils/backNavigation';
 
 const ZONE_TYPES: LiveLevelZone['type'][] = ['Supply', 'Demand', 'Support', 'Resistance', 'Liquidity', 'Custom'];
-const CONFIRMATION_TIMEFRAMES: LiveConfirmationTimeframe[] = ['1M', '5M', '15M', '1H', '4H'];
+const CONFIRMATION_TIMEFRAMES: LiveConfirmationTimeframe[] = [...ALL_TIMEFRAME_ORDER];
 
 interface LiveViewProps {
   userId?: string | null;
@@ -79,6 +94,7 @@ interface LiveViewProps {
   onUpdateReport?: (updated: SavedReport) => Promise<void>;
   onLaunchJournalFromTrade?: (ctx: Omit<JournalLaunchContext, 'requestId'>) => void;
   onSavePreparationJournal?: (entry: JournalEntry) => Promise<void>;
+  isAnimationPaused?: boolean;
 }
 
 const createEmptyScenarioDraft = (): LiveWatchScenario => {
@@ -146,16 +162,25 @@ export const LiveView: React.FC<LiveViewProps> = ({
   onUpdateReport,
   onLaunchJournalFromTrade,
   onSavePreparationJournal,
+  isAnimationPaused = false,
 }) => {
+  const monitoring = useOptionalMonitoring();
+  const featurePreferences = monitoring?.featurePreferences || createDefaultAppFeaturePreferences();
+  const liveViewMode = featurePreferences.liveView;
+  const scenarioSortMode = featurePreferences.scenarioSortMode;
+  const scope = normalizeAccountScope(userId);
+
   const enabledInstruments = useMemo(
     () => getEnabledInstrumentSymbols(instrumentsConfig),
     [instrumentsConfig]
   );
-  const [workspace, setWorkspace] = useState<LiveWorkspaceData>(() =>
+  const [localWorkspace, setLocalWorkspace] = useState<LiveWorkspaceData>(() =>
     createInitialLiveWorkspace(userId || 'local', getEnabledInstrumentSymbols(instrumentsConfig))
   );
-  const [loading, setLoading] = useState(true);
+  const workspace = monitoring ? monitoring.liveWorkspace : localWorkspace;
+  const [loading, setLoading] = useState(!monitoring);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [showInfoDisclosure, setShowInfoDisclosure] = useState(false);
 
   // Manual observation inputs
   const [manualLastInput, setManualLastInput] = useState('');
@@ -164,6 +189,13 @@ export const LiveView: React.FC<LiveViewProps> = ({
   const [quoteFetchError, setQuoteFetchError] = useState<string | null>(null);
   const [isFetchingQuote, setIsFetchingQuote] = useState(false);
   const [autoPollPublic, setAutoPollPublic] = useState(false);
+
+  // Price Alert Rules Modal & confirm state
+  const [isPriceAlertModalOpen, setIsPriceAlertModalOpen] = useState(false);
+  const [editingAlertRule, setEditingAlertRule] = useState<PriceAlertRule | null>(null);
+  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
+  const [showArchivesSection, setShowArchivesSection] = useState(false);
+  const [archiveFeedback, setArchiveFeedback] = useState<string | null>(null);
 
   // Scenario editor state (isolated deep copy)
   const [isScenarioModalOpen, setIsScenarioModalOpen] = useState(false);
@@ -220,25 +252,38 @@ export const LiveView: React.FC<LiveViewProps> = ({
   const currentAccountRef = useRef(userId);
   currentAccountRef.current = userId;
 
-  // Load workspace for active account scope; clear stale transient modals on account switch
+  // Load workspace for active account scope when standalone; clear stale transient modals on account switch
   useEffect(() => {
     let mounted = true;
-    setLoading(true);
     setSaveError(null);
     setQuoteFetchError(null);
     setIsScenarioModalOpen(false);
     setIsLevelEditorOpen(false);
     setIsEventEditorOpen(false);
+    setIsPriceAlertModalOpen(false);
     setTradeModalState(null);
     setReportPickerForLiveScenario(null);
     setTradeSavedFeedback(null);
     setShowResetInstrumentConfirm(false);
     setShowResetWorkspaceConfirm(false);
 
+    if (monitoring) {
+      setLoading(false);
+      const ws = monitoring.liveWorkspace;
+      const inst = ws.instruments[ws.activePair];
+      setManualLastInput(inst?.quote?.price !== null && inst?.quote?.price !== undefined ? String(inst.quote.price) : '');
+      setManualBidInput(inst?.quote?.bid !== null && inst?.quote?.bid !== undefined ? String(inst.quote.bid) : '');
+      setManualAskInput(inst?.quote?.ask !== null && inst?.quote?.ask !== undefined ? String(inst.quote.ask) : '');
+      return () => {
+        mounted = false;
+      };
+    }
+
+    setLoading(true);
     getLiveWorkspace(userId)
       .then((ws) => {
         if (!mounted) return;
-        setWorkspace(ws);
+        setLocalWorkspace(ws);
         const inst = ws.instruments[ws.activePair];
         setManualLastInput(inst?.quote?.price !== null && inst?.quote?.price !== undefined ? String(inst.quote.price) : '');
         setManualBidInput(inst?.quote?.bid !== null && inst?.quote?.bid !== undefined ? String(inst.quote.bid) : '');
@@ -255,7 +300,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
     return () => {
       mounted = false;
     };
-  }, [userId]);
+  }, [userId, Boolean(monitoring)]);
 
   const activePair: TradingPair = enabledInstruments.includes(workspace.activePair)
     ? (workspace.activePair as TradingPair)
@@ -274,18 +319,26 @@ export const LiveView: React.FC<LiveViewProps> = ({
   }, [loading, workspace.activePair, activePair, workspace.instruments]);
 
   const persistWorkspace = useCallback(async (updater: (prev: LiveWorkspaceData) => LiveWorkspaceData) => {
-    const scope = currentAccountRef.current;
+    setSaveError(null);
+    if (monitoring) {
+      try {
+        await monitoring.updateLiveWorkspace(updater);
+      } catch (err) {
+        setSaveError((err as Error).message || 'Failed to save Live workspace locally.');
+      }
+      return;
+    }
+    const scopeId = currentAccountRef.current;
     const prev = workspaceRef.current;
     const next = updater(prev);
     workspaceRef.current = next;
-    setWorkspace(next);
-    setSaveError(null);
+    setLocalWorkspace(next);
     try {
-      await saveLiveWorkspace(next, scope);
+      await saveLiveWorkspace(next, scopeId);
     } catch (err) {
       setSaveError((err as Error).message || 'Failed to save Live workspace locally.');
     }
-  }, []);
+  }, [monitoring]);
 
   const updateInstrument = useCallback(
     async (pair: TradingPair, updater: (prev: LiveInstrumentState) => LiveInstrumentState) => {
@@ -347,6 +400,15 @@ export const LiveView: React.FC<LiveViewProps> = ({
     setQuoteFetchError(null);
     setIsFetchingQuote(true);
     try {
+      if (monitoring) {
+        const nextQuote = await monitoring.refreshPublicQuote(activePair);
+        if (nextQuote && nextQuote.status === 'fresh' && nextQuote.price !== null) {
+          setManualLastInput(String(nextQuote.price));
+        } else if (nextQuote) {
+          setQuoteFetchError(nextQuote.error || 'Public quote unavailable for this instrument.');
+        }
+        return;
+      }
       const nextQuote = await fetchPublicQuoteForPair(activePair);
       if (nextQuote.status === 'fresh' && nextQuote.price !== null) {
         await applyQuoteAndEvaluate(activePair, nextQuote);
@@ -362,18 +424,18 @@ export const LiveView: React.FC<LiveViewProps> = ({
     } finally {
       setIsFetchingQuote(false);
     }
-  }, [activePair, applyQuoteAndEvaluate, updateInstrument]);
+  }, [activePair, applyQuoteAndEvaluate, monitoring, updateInstrument]);
 
-  // Auto-poll ONLY when explicitly enabled in Public Feed mode for supported instruments
+  // Standalone auto-poll fallback ONLY when outside MonitoringProvider (MonitoringContext runs unified foreground polling)
   useEffect(() => {
-    if (!autoPollPublic || activeInstrument.quote.mode !== 'public_rest' || activePair !== 'BTCUSD') {
+    if (monitoring || !autoPollPublic || activeInstrument.quote.mode !== 'public_rest' || activePair !== 'BTCUSD') {
       return;
     }
     const timer = setInterval(() => {
-      handleFetchPublicQuote();
+      void handleFetchPublicQuote();
     }, 15000);
     return () => clearInterval(timer);
-  }, [autoPollPublic, activeInstrument.quote.mode, activePair, handleFetchPublicQuote]);
+  }, [monitoring, autoPollPublic, activeInstrument.quote.mode, activePair, handleFetchPublicQuote]);
 
   const handleSaveManualQuote = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -392,6 +454,14 @@ export const LiveView: React.FC<LiveViewProps> = ({
     }
     if (parsedAsk !== null && (!Number.isFinite(parsedAsk) || parsedAsk <= 0)) {
       setQuoteFetchError('Ask price must be a positive number.');
+      return;
+    }
+
+    if (monitoring) {
+      await monitoring.submitManualQuote(activePair, parsedLast, 'manual', {
+        bid: parsedBid,
+        ask: parsedAsk,
+      });
       return;
     }
 
@@ -652,11 +722,12 @@ export const LiveView: React.FC<LiveViewProps> = ({
     setConfirmDeleteEventId(null);
   };
 
-  // Keyboard Escape support for topmost open editor
+  // Keyboard Escape support for topmost open editor or disclosure
   useEffect(() => {
-    if (!isScenarioModalOpen && !isLevelEditorOpen && !isEventEditorOpen && !reportPickerForLiveScenario) return;
+    if (!isScenarioModalOpen && !isLevelEditorOpen && !isEventEditorOpen && !reportPickerForLiveScenario && !showInfoDisclosure) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (isPriceAlertModalOpen) return;
       e.preventDefault();
       if (reportPickerForLiveScenario) {
         setReportPickerForLiveScenario(null);
@@ -669,6 +740,8 @@ export const LiveView: React.FC<LiveViewProps> = ({
       } else if (isEventEditorOpen) {
         if (showEventDiscardConfirm) setShowEventDiscardConfirm(false);
         else handleRequestCloseEventEditor();
+      } else if (showInfoDisclosure) {
+        setShowInfoDisclosure(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -677,7 +750,9 @@ export const LiveView: React.FC<LiveViewProps> = ({
     isScenarioModalOpen,
     isLevelEditorOpen,
     isEventEditorOpen,
+    isPriceAlertModalOpen,
     reportPickerForLiveScenario,
+    showInfoDisclosure,
     showScenarioDiscardConfirm,
     showLevelDiscardConfirm,
     showEventDiscardConfirm,
@@ -686,9 +761,9 @@ export const LiveView: React.FC<LiveViewProps> = ({
     handleRequestCloseEventEditor,
   ]);
 
-  // Register topmost Android Back handler when any Live editor modal is open
+  // Register topmost Android Back handler when any Live editor modal or disclosure is open
   useEffect(() => {
-    if (!isScenarioModalOpen && !isLevelEditorOpen && !isEventEditorOpen && !reportPickerForLiveScenario) return;
+    if (!isScenarioModalOpen && !isLevelEditorOpen && !isEventEditorOpen && !reportPickerForLiveScenario && !showInfoDisclosure) return;
     return registerBackHandler(() => {
       if (reportPickerForLiveScenario) {
         setReportPickerForLiveScenario(null);
@@ -701,6 +776,8 @@ export const LiveView: React.FC<LiveViewProps> = ({
       } else if (isEventEditorOpen) {
         if (showEventDiscardConfirm) setShowEventDiscardConfirm(false);
         else handleRequestCloseEventEditor();
+      } else if (showInfoDisclosure) {
+        setShowInfoDisclosure(false);
       }
     });
   }, [
@@ -708,6 +785,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
     isLevelEditorOpen,
     isEventEditorOpen,
     reportPickerForLiveScenario,
+    showInfoDisclosure,
     showScenarioDiscardConfirm,
     showLevelDiscardConfirm,
     showEventDiscardConfirm,
@@ -908,7 +986,11 @@ export const LiveView: React.FC<LiveViewProps> = ({
 
   const handleResetCurrentInstrument = async () => {
     const updated = await resetLiveInstrument(activePair, userId);
-    setWorkspace(updated);
+    if (monitoring) {
+      await monitoring.reloadLiveWorkspace();
+    } else {
+      setLocalWorkspace(updated);
+    }
     setManualLastInput('');
     setManualBidInput('');
     setManualAskInput('');
@@ -917,11 +999,116 @@ export const LiveView: React.FC<LiveViewProps> = ({
 
   const handleResetEntireLiveWorkspace = async () => {
     const updated = await resetLiveWorkspace(userId);
-    setWorkspace(updated);
+    if (monitoring) {
+      await monitoring.reloadLiveWorkspace();
+    } else {
+      setLocalWorkspace(updated);
+    }
     setManualLastInput('');
     setManualBidInput('');
     setManualAskInput('');
     setShowResetWorkspaceConfirm(false);
+  };
+
+  const handleSaveArchiveToJournal = async (
+    archive: LiveDailyArchive,
+    entryType: 'general' | 'daily_reflection'
+  ) => {
+    if (!onSavePreparationJournal) return;
+    const now = Date.now();
+    const pairSummaries = Object.entries(archive.workspaceSnapshot?.instruments || {})
+      .filter(([, inst]) =>
+        Boolean(
+          (inst.marketConditionSummary || '').trim() ||
+            (inst.scenarios?.length || 0) > 0 ||
+            (inst.keyLevels?.length || 0) > 0
+        )
+      )
+      .map(
+        ([pair, inst]) =>
+          `${pair}: ${inst.scenarios?.length || 0} scenarios, ${inst.keyLevels?.length || 0} levels${
+            inst.marketConditionSummary?.trim() ? ` — ${inst.marketConditionSummary.trim()}` : ''
+          }`
+      )
+      .join('\n');
+    const id = `jrn_live_${now}_${Math.random().toString(36).slice(2, 7)}`;
+    await onSavePreparationJournal({
+      id,
+      userId: scope,
+      entryType,
+      date: archive.sessionDate,
+      timezone: archive.timezone,
+      title:
+        entryType === 'daily_reflection'
+          ? `Live Session Reflection — ${archive.sessionDate}`
+          : `Live Session Archive — ${archive.sessionDate}`,
+      notes:
+        pairSummaries ||
+        `Live session archived for ${archive.sessionDate} (${archive.timezone}).`,
+      reflection:
+        entryType === 'daily_reflection'
+          ? {
+              keyLessons: pairSummaries || undefined,
+            }
+          : undefined,
+      emotionalState: '',
+      tags: ['live-archive'],
+      createdAt: now,
+      updatedAt: now,
+    });
+    if (monitoring) {
+      await monitoring.markArchiveSaved(archive.id, {
+        journalEntryId: id,
+        reflectionAdded: entryType === 'daily_reflection',
+      });
+    }
+    setArchiveFeedback(
+      entryType === 'daily_reflection'
+        ? `Added reflection for ${archive.sessionDate} to Journal.`
+        : `Saved ${archive.sessionDate} Live session to Journal.`
+    );
+    setTimeout(() => setArchiveFeedback(null), 3000);
+  };
+
+  const validLoadedScenarios = useMemo(() => {
+    if (!loadedReport?.scenarios) return { valid: [] as PlannedScenario[], excludedCount: 0 };
+    const valid = sortScenariosByPreference(
+      loadedReport.scenarios.filter((sc) => normalizeScenarioMeta(sc).validity === 'Valid'),
+      scenarioSortMode
+    );
+    return {
+      valid,
+      excludedCount: loadedReport.scenarios.length - valid.length,
+    };
+  }, [loadedReport, scenarioSortMode]);
+
+  const sortedWatchScenarios = useMemo(() => {
+    const items = [...activeInstrument.scenarios];
+    if (scenarioSortMode !== 'grade_desc') return items;
+    const rankGrade = (sc: LiveWatchScenario): number => {
+      const srcRep = sc.sourceReportId ? reportsById.get(sc.sourceReportId) : undefined;
+      const srcSc =
+        srcRep && sc.sourceScenarioId
+          ? srcRep.scenarios?.find((s) => s.id === sc.sourceScenarioId)
+          : undefined;
+      const g = srcSc ? normalizeScenarioMeta(srcSc).grade : '';
+      const order: Record<string, number> = { 'A++': 7, 'A+': 6, A: 5, 'A-': 4, 'B+': 3, B: 2, C: 1, '': 0 };
+      return order[g] || 0;
+    };
+    return items.sort((a, b) => rankGrade(b) - rankGrade(a) || a.createdAt - b.createdAt);
+  }, [activeInstrument.scenarios, scenarioSortMode, reportsById]);
+
+  const activePairAlertRules = useMemo(() => {
+    return (monitoring?.alertRules || []).filter((r) => r.pair === activePair);
+  }, [monitoring?.alertRules, activePair]);
+
+  const allDailyArchives = monitoring?.liveDailyArchives || [];
+
+  const getConditionLabel = (rule: PriceAlertRule) => {
+    if (rule.condition === 'enters_zone') {
+      return `Enters Zone [${rule.zoneLow ?? '—'} – ${rule.zoneHigh ?? '—'}]`;
+    }
+    return `${rule.condition === 'crosses_above' ? 'Crosses Above' : 'Crosses Below'} ${rule.targetPrice ?? '—'}`;
   };
 
   if (loading) {
@@ -932,741 +1119,583 @@ export const LiveView: React.FC<LiveViewProps> = ({
     );
   }
 
-  return (
-    <div className="max-w-6xl mx-auto px-3.5 sm:px-6 py-5 sm:py-7 space-y-6">
-      {/* Page Header & Honest Local-Only Disclosure */}
-      <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 pb-4 border-b border-app">
-        <div className="space-y-2">
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <Activity className="w-6 h-6 text-emerald-theme shrink-0" />
-            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-app-main">
-              Live Workspace
-            </h1>
-            <span className="text-xs text-app-secondary">·</span>
-            <span className="text-xs font-medium text-app-secondary">
-              Execution Monitoring &amp; Setup Watch
-            </span>
-          </div>
+  const sessionDateLabel = workspace.sessionDate || formatDateInTimezone(new Date(), featurePreferences.timezone);
+  const sessionTzLabel = workspace.sessionTimezone || featurePreferences.timezone;
 
-          <div className="flex items-start gap-2 text-[11px] text-app-secondary bg-app-field/70 border border-app px-3 py-2 rounded-lg max-w-2xl">
-            <Info className="w-3.5 h-3.5 text-emerald-theme shrink-0 mt-0.5" />
-            <span>
-              <strong className="text-app-main">Local-Only &amp; Foreground Monitoring:</strong>{' '}
-              Live workspace scenarios, levels, events, and alert logs are stored strictly locally on this device (included in JSON backups; not synced to cloud accounts). Condition checks and alerts operate only while the app is open in the foreground.
-            </span>
+  const openAddAlertModal = () => {
+    setEditingAlertRule(null);
+    setIsPriceAlertModalOpen(true);
+  };
+
+  const openEditAlertModal = (rule: PriceAlertRule) => {
+    setEditingAlertRule(rule);
+    setIsPriceAlertModalOpen(true);
+  };
+
+  const priceFeedSection = (
+    <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-app/60">
+        <div>
+          <div className="text-xs font-semibold text-app-secondary">
+            Active Instrument &amp; Observed Price
+          </div>
+          <div className="text-2xl font-extrabold text-app-main tracking-tight">
+            {activePair}
           </div>
         </div>
 
-        {/* Instrument Tabs & Reset Controls */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <div className="inline-flex items-center flex-wrap gap-0.5 p-1 rounded-lg bg-app-secondary border border-app">
-            {enabledInstruments.map((pair) => (
-              <button
-                key={pair}
-                type="button"
-                onClick={() => handleSelectInstrument(pair)}
-                className={`px-3 py-1.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  activePair === pair
-                    ? 'bg-emerald-theme text-white shadow-2xs'
-                    : 'text-app-secondary hover:text-app-main'
-                }`}
-              >
-                {pair}
-              </button>
-            ))}
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-semibold border ${quoteHealth.tone}`}>
+            {activeInstrument.quote.mode === 'public_rest' && !quoteHealth.stale ? (
+              <Wifi className="w-3.5 h-3.5" />
+            ) : activeInstrument.quote.status === 'disconnected' ? (
+              <WifiOff className="w-3.5 h-3.5" />
+            ) : (
+              <Clock className="w-3.5 h-3.5" />
+            )}
+            <span>{quoteHealth.label}</span>
+          </span>
+
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-app-secondary border border-app text-[11px]">
+            <button
+              type="button"
+              onClick={() => {
+                setAutoPollPublic(false);
+                setQuoteFetchError(null);
+                updateInstrument(activePair, (inst) => ({
+                  ...inst,
+                  quote: {
+                    ...inst.quote,
+                    mode: 'manual',
+                    provider: 'Manual Observation',
+                    priceType: 'manual',
+                    status: inst.quote.price !== null ? 'manual' : 'disconnected',
+                  },
+                }));
+              }}
+              className={`px-2.5 py-1 rounded font-semibold cursor-pointer ${
+                activeInstrument.quote.mode === 'manual'
+                  ? 'bg-app-main text-app-main shadow-2xs'
+                  : 'text-app-secondary hover:text-app-main'
+              }`}
+            >
+              Manual
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                updateInstrument(activePair, (inst) => ({
+                  ...inst,
+                  quote: {
+                    ...inst.quote,
+                    mode: 'public_rest',
+                  },
+                }));
+              }}
+              className={`px-2.5 py-1 rounded font-semibold cursor-pointer ${
+                activeInstrument.quote.mode === 'public_rest'
+                  ? 'bg-app-main text-app-main shadow-2xs'
+                  : 'text-app-secondary hover:text-app-main'
+              }`}
+            >
+              Public Feed
+            </button>
           </div>
-
-          <button
-            type="button"
-            onClick={() => setShowResetInstrumentConfirm((v) => !v)}
-            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-app-secondary hover:text-rose-600 bg-app-secondary border border-app rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title={`Reset only ${activePair} in Live`}
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Reset {activePair}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowResetWorkspaceConfirm((v) => !v)}
-            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 border border-rose-300/60 dark:border-rose-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Reset all Live instruments and watchlists"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Reset Live</span>
-          </button>
         </div>
       </div>
 
-      {/* Inline Reset Confirmations */}
-      {showResetInstrumentConfirm && (
-        <div className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <span className="text-rose-800 dark:text-rose-200 font-medium">
-            Clear all {activePair} scenarios, levels, events, alerts, and quote state in Live? Saved Analysis Reports and Journal entries are never affected.
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowResetInstrumentConfirm(false)}
-              className="px-3 py-1.5 text-xs font-medium text-app-main bg-app-main border border-app rounded cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={handleResetCurrentInstrument}
-              className="px-3 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded cursor-pointer"
-            >
-              Confirm Reset {activePair}
-            </button>
+      {/* Large Price Readout */}
+      <div className="flex flex-wrap items-baseline justify-between gap-4">
+        <div>
+          <div className="text-3xl sm:text-4xl font-extrabold font-mono tabular-nums text-app-main">
+            {activeInstrument.quote.price !== null ? activeInstrument.quote.price : '—'}
           </div>
-        </div>
-      )}
-
-      {showResetWorkspaceConfirm && (
-        <div className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <span className="text-rose-800 dark:text-rose-200 font-medium">
-            Reset the entire Live workspace across all configured instruments ({enabledInstruments.join(', ')})? Saved Analysis Reports, Journal entries, and Strategies remain untouched.
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowResetWorkspaceConfirm(false)}
-              className="px-3 py-1.5 text-xs font-medium text-app-main bg-app-main border border-app rounded cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={handleResetEntireLiveWorkspace}
-              className="px-3 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded cursor-pointer"
-            >
-              Confirm Reset Live
-            </button>
-          </div>
-        </div>
-      )}
-
-      {saveError && (
-        <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-300 text-rose-700 dark:text-rose-300 text-xs flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>{saveError}</span>
-        </div>
-      )}
-
-      {/* Alerts Log Banner (if any unacknowledged or recent alerts exist) */}
-      {activeInstrument.alerts.length > 0 && (
-        <section className="p-4 rounded-xl border border-amber-300/70 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/20 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-bold text-app-main">
-              <Bell className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-              <span>Triggered Zone Alerts ({unacknowledgedAlerts.length} active)</span>
-            </div>
-          </div>
-          <div className="space-y-1.5">
-            {activeInstrument.alerts.slice(0, 6).map((al) => (
-              <div
-                key={al.id}
-                className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-app-main border border-app text-xs"
-              >
-                <div className="space-y-0.5 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-bold text-app-main">{al.title}</span>
-                    <span className="text-[11px] text-app-secondary">
-                      · {new Date(al.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-app-secondary">{al.message}</p>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {!al.acknowledged && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateInstrument(activePair, (inst) => ({
-                          ...inst,
-                          alerts: inst.alerts.map((x) => (x.id === al.id ? { ...x, acknowledged: true } : x)),
-                        }))
-                      }
-                      className="px-2.5 py-1 text-[11px] font-semibold bg-emerald-pale text-emerald-theme rounded border border-emerald-500/30 cursor-pointer"
-                    >
-                      Acknowledge
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateInstrument(activePair, (inst) => ({
-                        ...inst,
-                        alerts: inst.alerts.filter((x) => x.id !== al.id),
-                      }))
-                    }
-                    className="p-1 text-app-secondary hover:text-rose-500 rounded cursor-pointer"
-                    title="Dismiss alert"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* Top Grid: Price Card + Market Condition Summary */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Price & Feed Status Card */}
-        <section className="lg:col-span-7 p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-app/60">
-            <div>
-              <div className="text-xs font-semibold text-app-secondary">
-                Active Instrument &amp; Observed Price
-              </div>
-              <div className="text-2xl font-extrabold text-app-main tracking-tight">
-                {activePair}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-semibold border ${quoteHealth.tone}`}>
-                {activeInstrument.quote.mode === 'public_rest' && !quoteHealth.stale ? (
-                  <Wifi className="w-3.5 h-3.5" />
-                ) : activeInstrument.quote.status === 'disconnected' ? (
-                  <WifiOff className="w-3.5 h-3.5" />
-                ) : (
-                  <Clock className="w-3.5 h-3.5" />
-                )}
-                <span>{quoteHealth.label}</span>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-app-secondary mt-1 font-mono tabular-nums">
+            {activeInstrument.quote.bid !== null && activeInstrument.quote.bid !== undefined && (
+              <span>Bid: {activeInstrument.quote.bid}</span>
+            )}
+            {activeInstrument.quote.ask !== null && activeInstrument.quote.ask !== undefined && (
+              <span>· Ask: {activeInstrument.quote.ask}</span>
+            )}
+            <span>
+              Quote type:{' '}
+              {activeInstrument.quote.mode === 'public_rest'
+                ? `Spot (${activeInstrument.quote.priceType})`
+                : 'Manual'}
+            </span>
+            {activeInstrument.quote.mode === 'public_rest' && activePair === 'BTCUSD' && (
+              <span className="font-sans text-[11px] text-amber-700 dark:text-amber-300">
+                · Public spot reference (not Exness bid/ask)
               </span>
+            )}
+          </div>
+        </div>
 
-              <div className="inline-flex items-center p-0.5 rounded-lg bg-app-secondary border border-app text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAutoPollPublic(false);
-                    setQuoteFetchError(null);
-                    updateInstrument(activePair, (inst) => ({
-                      ...inst,
-                      quote: {
-                        ...inst.quote,
-                        mode: 'manual',
-                        provider: 'Manual Observation',
-                        priceType: 'manual',
-                        status: inst.quote.price !== null ? 'manual' : 'disconnected',
-                      },
-                    }));
-                  }}
-                  className={`px-2.5 py-1 rounded font-semibold cursor-pointer ${
-                    activeInstrument.quote.mode === 'manual'
-                      ? 'bg-app-main text-app-main shadow-2xs'
-                      : 'text-app-secondary hover:text-app-main'
-                  }`}
-                >
-                  Manual
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateInstrument(activePair, (inst) => ({
-                      ...inst,
-                      quote: {
-                        ...inst.quote,
-                        mode: 'public_rest',
-                      },
-                    }));
-                  }}
-                  className={`px-2.5 py-1 rounded font-semibold cursor-pointer ${
-                    activeInstrument.quote.mode === 'public_rest'
-                      ? 'bg-app-main text-app-main shadow-2xs'
-                      : 'text-app-secondary hover:text-app-main'
-                  }`}
-                >
-                  Public Feed
-                </button>
-              </div>
+        <div className="text-right text-[11px] text-app-secondary space-y-0.5">
+          <div className="font-semibold text-app-main">
+            Source: {activeInstrument.quote.mode === 'manual' ? `Manual (${activePair})` : activeInstrument.quote.provider}
+          </div>
+          <div className="font-mono tabular-nums">
+            {activeInstrument.quote.mode === 'public_rest' ? (
+              activeInstrument.quote.providerTimestamp ? (
+                `Provider timestamp: ${new Date(activeInstrument.quote.providerTimestamp).toLocaleString()}`
+              ) : activeInstrument.quote.fetchedAt ? (
+                `Retrieval time: ${new Date(activeInstrument.quote.fetchedAt).toLocaleString()}`
+              ) : (
+                'Not fetched yet'
+              )
+            ) : activeInstrument.quote.timestamp ? (
+              `Manual entry time: ${new Date(activeInstrument.quote.timestamp).toLocaleString()}`
+            ) : (
+              'No manual observation recorded'
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Manual vs Public Feed Controls */}
+      {activeInstrument.quote.mode === 'public_rest' ? (
+        <div className="p-3 rounded-lg bg-app-secondary/50 border border-app space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-app-secondary">
+              {activePair === 'BTCUSD'
+                ? 'Source: Coinbase BTC-USD spot quote (public reference; not Exness bid/ask).'
+                : `No public unauthenticated live feed is configured for ${activePair}. Switch to Manual for ${activePair} observations.`}
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              {activePair === 'BTCUSD' && !monitoring && (
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-app-main cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoPollPublic}
+                    onChange={(e) => setAutoPollPublic(e.target.checked)}
+                    className="rounded text-emerald-theme"
+                  />
+                  <span>Auto 15s</span>
+                </label>
+              )}
+              <button
+                type="button"
+                onClick={handleFetchPublicQuote}
+                disabled={isFetchingQuote}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-theme hover:bg-emerald-theme-hover rounded cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isFetchingQuote ? 'animate-spin' : ''}`} />
+                <span>
+                  {isFetchingQuote
+                    ? 'Refreshing...'
+                    : quoteFetchError || activeInstrument.quote.status === 'disconnected'
+                    ? 'Retry'
+                    : 'Refresh Quote'}
+                </span>
+              </button>
             </div>
           </div>
-
-          {/* Large Price Readout */}
-          <div className="flex flex-wrap items-baseline justify-between gap-4">
+          {(quoteFetchError || activeInstrument.quote.error) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded bg-rose-50 dark:bg-rose-950/30 border border-rose-300/70 text-[11px] text-rose-700 dark:text-rose-300 font-medium">
+              <span>{quoteFetchError || activeInstrument.quote.error}</span>
+              <button
+                type="button"
+                onClick={handleFetchPublicQuote}
+                disabled={isFetchingQuote}
+                className="px-2 py-0.5 rounded bg-rose-600 text-white font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <form onSubmit={handleSaveManualQuote} className="p-3 rounded-lg bg-app-secondary/50 border border-app space-y-2.5 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
             <div>
-              <div className="text-3xl sm:text-4xl font-extrabold font-mono tabular-nums text-app-main">
-                {activeInstrument.quote.price !== null ? activeInstrument.quote.price : '—'}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-app-secondary mt-1 font-mono tabular-nums">
-                {activeInstrument.quote.bid !== null && activeInstrument.quote.bid !== undefined && (
-                  <span>Bid: {activeInstrument.quote.bid}</span>
-                )}
-                {activeInstrument.quote.ask !== null && activeInstrument.quote.ask !== undefined && (
-                  <span>· Ask: {activeInstrument.quote.ask}</span>
-                )}
-                <span>
-                  Quote type:{' '}
-                  {activeInstrument.quote.mode === 'public_rest'
-                    ? `Spot (${activeInstrument.quote.priceType})`
-                    : 'Manual'}
+              <label className="block text-[11px] font-medium text-app-secondary mb-1">
+                Observed Price
+              </label>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={manualLastInput}
+                onChange={(e) => setManualLastInput(e.target.value)}
+                placeholder={
+                  activePair === 'XAUUSD'
+                    ? 'e.g. 2685.50'
+                    : activePair === 'BTCUSD'
+                    ? 'e.g. 94250'
+                    : activePair === 'EURUSD'
+                    ? 'e.g. 1.0845'
+                    : `Observed ${activePair} price`
+                }
+                className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-xs text-app-main"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-app-secondary mb-1">
+                Bid (Optional)
+              </label>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={manualBidInput}
+                onChange={(e) => setManualBidInput(e.target.value)}
+                placeholder="Optional"
+                className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-xs text-app-main"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-app-secondary mb-1">
+                Ask (Optional)
+              </label>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={manualAskInput}
+                onChange={(e) => setManualAskInput(e.target.value)}
+                placeholder="Optional"
+                className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-xs text-app-main"
+              />
+            </div>
+            <button
+              type="submit"
+              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-theme hover:bg-emerald-theme-hover rounded cursor-pointer"
+            >
+              Update Price
+            </button>
+          </div>
+          {quoteFetchError && (
+            <div className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">
+              {quoteFetchError}
+            </div>
+          )}
+        </form>
+      )}
+    </section>
+  );
+
+  const conditionSummarySection = (
+    <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main flex flex-col justify-between space-y-3 h-full">
+      <div className="space-y-1">
+        <h2 className="text-sm font-bold text-app-main">
+          {activePair} Condition Summary
+        </h2>
+        <p className="text-[11px] text-app-secondary">
+          Track active liquidity draw, session narrative, and what must happen before entry.
+        </p>
+      </div>
+      <textarea
+        rows={liveViewMode === 'focus' ? 4 : 5}
+        spellCheck
+        autoCorrect="on"
+        autoCapitalize="sentences"
+        value={activeInstrument.marketConditionSummary}
+        onChange={(e) => {
+          const val = e.target.value;
+          updateInstrument(activePair, (inst) => ({
+            ...inst,
+            marketConditionSummary: val,
+            updatedAt: Date.now(),
+          }));
+        }}
+        placeholder={`Current ${activePair} narrative: key HTF POI, session sweep status, or stand-aside rules...`}
+        className="w-full flex-1 px-3 py-2 text-xs bg-app-field border border-app rounded-lg text-app-main focus:outline-hidden focus:border-emerald-600 resize-y leading-relaxed"
+      />
+    </section>
+  );
+
+  const loadedReportSection = (
+    <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-3.5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <FileText className="w-4 h-4 text-emerald-theme" />
+            <h2 className="text-sm font-bold text-app-main">
+              Load Report Reference ({activePair})
+            </h2>
+          </div>
+          <p className="text-[11px] text-app-secondary mt-0.5">
+            Pulls Valid scenarios only from saved reports as read-only references or independent watch copies.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <select
+            aria-label="Load Saved Report in Live"
+            value={loadedReport ? loadedReport.id : ''}
+            onChange={(e) => {
+              setSelectedReportId(e.target.value);
+              setLoadedScenarioExpandedMap({});
+            }}
+            className="px-3 py-2 rounded-lg bg-app-field border border-app text-xs font-medium text-app-main max-w-full sm:max-w-xs cursor-pointer"
+          >
+            <option value="">
+              {orderedReportsForPicker.all.length === 0
+                ? 'No saved reports available'
+                : `Select a saved report (${orderedReportsForPicker.activePairMatches.length} for ${activePair})...`}
+            </option>
+            {orderedReportsForPicker.activePairMatches.length > 0 && (
+              <optgroup label={`${activePair} Reports`}>
+                {orderedReportsForPicker.activePairMatches.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {(r.title || 'Analysis')} — {r.pair} · Analysis {r.date}{r.time ? ` ${r.time}` : ''}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {orderedReportsForPicker.others.length > 0 && (
+              <optgroup label="Other Instruments">
+                {orderedReportsForPicker.others.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {(r.title || 'Analysis')} — {r.pair} · Analysis {r.date}{r.time ? ` ${r.time}` : ''}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+
+          {loadedReport && onOpenReport && (
+            <button
+              type="button"
+              onClick={() => onOpenReport(loadedReport.id)}
+              className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-emerald-theme bg-emerald-pale rounded-lg border border-emerald-500/30 hover:opacity-90 cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>View Report</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {selectedReportId && !loadedReport && (
+        <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-300/70 text-[11px] text-amber-800 dark:text-amber-200 flex items-center gap-2">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>The previously selected source report is no longer available in saved reports. Copied Live watch scenarios remain preserved.</span>
+        </div>
+      )}
+
+      {loadedReport && (
+        <div className="p-3.5 rounded-xl bg-app-secondary/40 border border-app space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-app/60">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-sm text-app-main">
+                  {loadedReport.title || `${loadedReport.pair} Analysis`}
                 </span>
-                {activeInstrument.quote.mode === 'public_rest' && activePair === 'BTCUSD' && (
-                  <span className="font-sans text-[11px] text-amber-700 dark:text-amber-300">
-                    · Public spot reference (not Exness bid/ask)
+                {validLoadedScenarios.excludedCount > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/30 border border-amber-300/60 text-amber-800 dark:text-amber-200 text-[10px] font-medium">
+                    {validLoadedScenarios.excludedCount} non-Valid scenario{validLoadedScenarios.excludedCount > 1 ? 's' : ''} hidden
                   </span>
                 )}
               </div>
-            </div>
-
-            <div className="text-right text-[11px] text-app-secondary space-y-0.5">
-              <div className="font-semibold text-app-main">
-                Source: {activeInstrument.quote.mode === 'manual' ? `Manual (${activePair})` : activeInstrument.quote.provider}
-              </div>
-              <div className="font-mono tabular-nums">
-                {activeInstrument.quote.mode === 'public_rest' ? (
-                  activeInstrument.quote.providerTimestamp ? (
-                    `Provider timestamp: ${new Date(activeInstrument.quote.providerTimestamp).toLocaleString()}`
-                  ) : activeInstrument.quote.fetchedAt ? (
-                    `Retrieval time: ${new Date(activeInstrument.quote.fetchedAt).toLocaleString()}`
-                  ) : (
-                    'Not fetched yet'
-                  )
-                ) : activeInstrument.quote.timestamp ? (
-                  `Manual entry time: ${new Date(activeInstrument.quote.timestamp).toLocaleString()}`
-                ) : (
-                  'No manual observation recorded'
-                )}
+              <div className="text-[11px] text-app-secondary flex flex-wrap items-center gap-2">
+                <span>Instrument: <strong className="text-app-main">{loadedReport.pair}</strong></span>
+                <span>·</span>
+                <span>Analysis Date/Time: <strong className="font-mono text-app-main">{loadedReport.date}{loadedReport.time ? ` ${loadedReport.time}` : ''}</strong></span>
+                <span>·</span>
+                <span>Session: <strong className="text-app-main">{loadedReport.session}</strong></span>
               </div>
             </div>
-          </div>
-
-          {/* Manual vs Public Feed Controls */}
-          {activeInstrument.quote.mode === 'public_rest' ? (
-            <div className="p-3 rounded-lg bg-app-secondary/50 border border-app space-y-2.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-app-secondary">
-                  {activePair === 'BTCUSD'
-                    ? 'Source: Coinbase BTC-USD spot price (last spot quote; not Exness bid/ask). Timestamp shows provider time when supplied or device retrieval time.'
-                    : `No public unauthenticated live feed is configured for ${activePair}. Switch to Manual for user-entered ${activePair} observations.`}
-                </span>
-                <div className="flex items-center gap-2 shrink-0">
-                  {activePair === 'BTCUSD' && (
-                    <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-app-main cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={autoPollPublic}
-                        onChange={(e) => setAutoPollPublic(e.target.checked)}
-                        className="rounded text-emerald-theme"
-                      />
-                      <span>Auto 15s</span>
-                    </label>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleFetchPublicQuote}
-                    disabled={isFetchingQuote}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-theme hover:bg-emerald-theme-hover rounded cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isFetchingQuote ? 'animate-spin' : ''}`} />
-                    <span>{isFetchingQuote ? 'Refreshing...' : 'Refresh Quote'}</span>
-                  </button>
-                </div>
-              </div>
-              {quoteFetchError && (
-                <div className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">
-                  {quoteFetchError}
-                </div>
-              )}
-            </div>
-          ) : (
-            <form onSubmit={handleSaveManualQuote} className="p-3 rounded-lg bg-app-secondary/50 border border-app space-y-2.5 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
-                <div>
-                  <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                    Observed Price
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={manualLastInput}
-                    onChange={(e) => setManualLastInput(e.target.value)}
-                    placeholder={
-                      activePair === 'XAUUSD'
-                        ? 'e.g. 2685.50'
-                        : activePair === 'BTCUSD'
-                        ? 'e.g. 94250'
-                        : activePair === 'EURUSD'
-                        ? 'e.g. 1.0845'
-                        : `Observed ${activePair} price`
-                    }
-                    className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-xs text-app-main"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                    Bid (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={manualBidInput}
-                    onChange={(e) => setManualBidInput(e.target.value)}
-                    placeholder="Optional"
-                    className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-xs text-app-main"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                    Ask (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={manualAskInput}
-                    onChange={(e) => setManualAskInput(e.target.value)}
-                    placeholder="Optional"
-                    className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-xs text-app-main"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-theme hover:bg-emerald-theme-hover rounded cursor-pointer"
-                >
-                  Update Price
-                </button>
-              </div>
-              {quoteFetchError && (
-                <div className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">
-                  {quoteFetchError}
-                </div>
-              )}
-            </form>
-          )}
-        </section>
-
-        {/* Market Condition Summary Card */}
-        <section className="lg:col-span-5 p-4 sm:p-5 rounded-xl border border-app bg-app-main flex flex-col justify-between space-y-3">
-          <div className="space-y-1">
-            <h2 className="text-sm font-bold text-app-main">
-              {activePair} Condition Summary
-            </h2>
-            <p className="text-[11px] text-app-secondary">
-              Track active liquidity draw, session narrative, and what must happen before entry.
-            </p>
-          </div>
-          <textarea
-            rows={5}
-            spellCheck
-            autoCorrect="on"
-            autoCapitalize="sentences"
-            value={activeInstrument.marketConditionSummary}
-            onChange={(e) => {
-              const val = e.target.value;
-              updateInstrument(activePair, (inst) => ({
-                ...inst,
-                marketConditionSummary: val,
-                updatedAt: Date.now(),
-              }));
-            }}
-            placeholder={`Current ${activePair} narrative: key HTF POI, session sweep status, or stand-aside rules...`}
-            className="w-full flex-1 px-3 py-2 text-xs bg-app-field border border-app rounded-lg text-app-main focus:outline-hidden focus:border-emerald-600 resize-y leading-relaxed"
-          />
-        </section>
-      </div>
-
-      {/* Saved Trade Feedback Banner */}
-      {tradeSavedFeedback && (
-        <div className="p-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 text-app-main">
-            <CheckCircle2 className="w-4 h-4 text-emerald-theme shrink-0" />
-            <span>
-              Trade recorded in <strong className="font-bold">{tradeSavedFeedback.reportTitle}</strong>.
-            </span>
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {onLaunchJournalFromTrade && (
-              <button
-                type="button"
-                onClick={() =>
-                  onLaunchJournalFromTrade({
-                    targetPhase: 'inTrade',
-                    mode: 'create',
-                    linkedReportId: tradeSavedFeedback.reportId,
-                    linkedReportTitle: tradeSavedFeedback.reportTitle,
-                    linkedTradeId: tradeSavedFeedback.tradeId,
-                    pair: tradeSavedFeedback.pair,
-                  })
-                }
-                className="px-2.5 py-1 rounded bg-emerald-theme text-white font-semibold hover:bg-emerald-theme-hover cursor-pointer"
-              >
-                Open in Journal
-              </button>
-            )}
-            {onOpenReport && (
-              <button
-                type="button"
-                onClick={() => onOpenReport(tradeSavedFeedback.reportId)}
-                className="px-2.5 py-1 rounded bg-app-main border border-app text-app-main font-semibold hover:bg-app-field cursor-pointer"
-              >
-                View Report
-              </button>
-            )}
             <button
               type="button"
-              onClick={() => setTradeSavedFeedback(null)}
-              className="p-1 text-app-secondary hover:text-app-main cursor-pointer"
-              aria-label="Dismiss trade confirmation"
+              onClick={() => setSelectedReportId('')}
+              className="text-[11px] text-app-secondary hover:text-app-main px-2 py-1 rounded border border-app bg-app-main cursor-pointer"
             >
-              <X className="w-3.5 h-3.5" />
+              Unload Reference
             </button>
           </div>
-        </div>
-      )}
 
-      {/* Load Report Reference Section */}
-      <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-3.5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <FileText className="w-4 h-4 text-emerald-theme" />
-              <h2 className="text-sm font-bold text-app-main">
-                Load Report Reference ({activePair})
-              </h2>
-            </div>
-            <p className="text-[11px] text-app-secondary mt-0.5">
-              Pull saved analysis scenarios into Live as read-only references or independent watch copies.
+          {validLoadedScenarios.valid.length === 0 ? (
+            <p className="text-[11px] text-app-secondary italic">
+              {(!loadedReport.scenarios || loadedReport.scenarios.length === 0)
+                ? 'No planned scenarios saved in this report. You can still record a trade via Record Trade on any Watch Scenario.'
+                : `No scenarios are marked Valid in this report (${validLoadedScenarios.excludedCount} scenario(s) marked Not reviewed or Invalid are filtered out).`}
             </p>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            <select
-              aria-label="Load Saved Report in Live"
-              value={loadedReport ? loadedReport.id : ''}
-              onChange={(e) => {
-                setSelectedReportId(e.target.value);
-                setLoadedScenarioExpandedMap({});
-              }}
-              className="px-3 py-2 rounded-lg bg-app-field border border-app text-xs font-medium text-app-main max-w-full sm:max-w-xs cursor-pointer"
-            >
-              <option value="">
-                {orderedReportsForPicker.all.length === 0
-                  ? 'No saved reports available'
-                  : `Select a saved report (${orderedReportsForPicker.activePairMatches.length} for ${activePair})...`}
-              </option>
-              {orderedReportsForPicker.activePairMatches.length > 0 && (
-                <optgroup label={`${activePair} Reports`}>
-                  {orderedReportsForPicker.activePairMatches.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {(r.title || 'Analysis')} — {r.pair} · Analysis {r.date}{r.time ? ` ${r.time}` : ''}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {orderedReportsForPicker.others.length > 0 && (
-                <optgroup label="Other Instruments">
-                  {orderedReportsForPicker.others.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {(r.title || 'Analysis')} — {r.pair} · Analysis {r.date}{r.time ? ` ${r.time}` : ''}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-            </select>
-
-            {loadedReport && onOpenReport && (
-              <button
-                type="button"
-                onClick={() => onOpenReport(loadedReport.id)}
-                className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-emerald-theme bg-emerald-pale rounded-lg border border-emerald-500/30 hover:opacity-90 cursor-pointer"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>View Report</span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        {selectedReportId && !loadedReport && (
-          <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-300/70 text-[11px] text-amber-800 dark:text-amber-200 flex items-center gap-2">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span>The previously selected source report is no longer available in saved reports. Copied Live watch scenarios remain preserved.</span>
-          </div>
-        )}
-
-        {loadedReport && (
-          <div className="p-3.5 rounded-xl bg-app-secondary/40 border border-app space-y-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-app/60">
-              <div className="space-y-0.5">
-                <div className="font-bold text-sm text-app-main">
-                  {loadedReport.title || `${loadedReport.pair} Analysis`}
-                </div>
-                <div className="text-[11px] text-app-secondary flex flex-wrap items-center gap-2">
-                  <span>Instrument: <strong className="text-app-main">{loadedReport.pair}</strong></span>
-                  <span>·</span>
-                  <span>Analysis Date/Time: <strong className="font-mono text-app-main">{loadedReport.date}{loadedReport.time ? ` ${loadedReport.time}` : ''}</strong></span>
-                  <span>·</span>
-                  <span>Session: <strong className="text-app-main">{loadedReport.session}</strong></span>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedReportId('')}
-                className="text-[11px] text-app-secondary hover:text-app-main px-2 py-1 rounded border border-app bg-app-main cursor-pointer"
-              >
-                Unload Reference
-              </button>
-            </div>
-
-            {(!loadedReport.scenarios || loadedReport.scenarios.length === 0) ? (
-              <p className="text-[11px] text-app-secondary italic">
-                No planned scenarios saved in this report. You can still record a discretionary trade via Record Trade on any Watch Scenario.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {loadedReport.scenarios.map((sc, idx) => {
-                  const isExp = Boolean(loadedScenarioExpandedMap[sc.id]);
-                  const headline = sc.label || `Scenario ${idx + 1}`;
-                  const stratLabel = sc.strategy || sc.strategySnapshot?.name;
-                  return (
-                    <div key={sc.id} className="p-3 rounded-lg bg-app-main border border-app space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-extrabold text-sm text-app-main">{headline}</span>
-                          {sc.direction && (
-                            <span
-                              className={`text-[10px] font-bold px-2 py-0.5 rounded border uppercase ${
-                                sc.direction === 'Buy'
-                                  ? 'bg-emerald-pale text-bullish border-emerald-500/40'
-                                  : 'bg-bearish-pale text-bearish border-rose-500/40'
-                              }`}
-                            >
-                              {sc.direction}
-                            </span>
-                          )}
-                          {stratLabel && (
-                            <span className="text-[11px] font-semibold text-emerald-theme">
-                              · {stratLabel}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => handleCopyLoadedScenarioToLive(loadedReport, sc)}
-                            className="px-2.5 py-1 rounded text-[11px] font-semibold text-emerald-theme bg-emerald-pale border border-emerald-500/30 hover:opacity-90 cursor-pointer"
+          ) : (
+            <div className="space-y-2">
+              {validLoadedScenarios.valid.map((sc, idx) => {
+                const isExp = Boolean(loadedScenarioExpandedMap[sc.id]);
+                const headline = sc.label || `Scenario ${idx + 1}`;
+                const stratLabel = sc.strategy || sc.strategySnapshot?.name;
+                const meta = normalizeScenarioMeta(sc);
+                return (
+                  <div key={sc.id} className="p-3 rounded-lg bg-app-main border border-emerald-500/40 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-extrabold text-sm text-app-main">{headline}</span>
+                        {meta.grade && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-pale text-emerald-theme border border-emerald-500/40 font-mono text-[10px] font-bold">
+                            {meta.grade}
+                          </span>
+                        )}
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-pale text-emerald-theme text-[10px] font-semibold">
+                          <Check className="w-2.5 h-2.5" />
+                          <span>Valid</span>
+                        </span>
+                        {sc.direction && (
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded border uppercase ${
+                              sc.direction === 'Buy'
+                                ? 'bg-emerald-pale text-bullish border-emerald-500/40'
+                                : 'bg-bearish-pale text-bearish border-rose-500/40'
+                            }`}
                           >
-                            {copiedLoadedScenarioId === sc.id ? 'Copied!' : 'Copy into Live'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              openTakeTradeForReportAndLiveScenario(
-                                loadedReport,
-                                {
-                                  ...createEmptyScenarioDraft(),
-                                  name: headline,
-                                  direction: sc.direction === 'Sell' ? 'Sell' : 'Buy',
-                                  strategy: stratLabel || '',
-                                  strategyId: sc.strategyId,
-                                  strategySnapshot: sc.strategySnapshot,
-                                  plannedResponse: sc.description || '',
-                                  sourceReportId: loadedReport.id,
-                                  sourceScenarioId: sc.id,
-                                },
-                                sc
-                              )
-                            }
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold text-white bg-emerald-theme hover:bg-emerald-theme-hover cursor-pointer"
-                          >
-                            <TrendingUp className="w-3 h-3" />
-                            <span>Record Trade</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setLoadedScenarioExpandedMap((prev) => ({ ...prev, [sc.id]: !isExp }))
-                            }
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] text-app-secondary hover:text-app-main border border-app bg-app-field cursor-pointer"
-                          >
-                            {isExp ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                            <span>{isExp ? 'Hide' : 'Details'}</span>
-                          </button>
-                        </div>
+                            {sc.direction}
+                          </span>
+                        )}
+                        {stratLabel && (
+                          <span className="text-[11px] font-semibold text-emerald-theme">
+                            · {stratLabel}
+                          </span>
+                        )}
                       </div>
 
-                      {isExp && (
-                        <div className="pt-2 border-t border-app/60 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
-                          {sc.description && (
-                            <div className="p-2 rounded bg-app-field/60 border border-app/50">
-                              <div className="font-bold text-app-secondary mb-0.5">Narrative</div>
-                              <div className="text-app-main whitespace-pre-wrap">{sc.description}</div>
-                            </div>
-                          )}
-                          {sc.entryConditions && (
-                            <div className="p-2 rounded bg-app-field/60 border border-app/50">
-                              <div className="font-bold text-app-secondary mb-0.5">Entry Rules</div>
-                              <div className="text-app-main whitespace-pre-wrap">{sc.entryConditions}</div>
-                            </div>
-                          )}
-                          {sc.invalidationConditions && (
-                            <div className="p-2 rounded bg-app-field/60 border border-app/50">
-                              <div className="font-bold text-app-secondary mb-0.5">Invalidation</div>
-                              <div className="text-app-main whitespace-pre-wrap">{sc.invalidationConditions}</div>
-                            </div>
-                          )}
-                        </div>
-                      )}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyLoadedScenarioToLive(loadedReport, sc)}
+                          className="px-2.5 py-1 rounded text-[11px] font-semibold text-emerald-theme bg-emerald-pale border border-emerald-500/30 hover:opacity-90 cursor-pointer"
+                        >
+                          {copiedLoadedScenarioId === sc.id ? 'Copied!' : 'Copy into Live'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openTakeTradeForReportAndLiveScenario(
+                              loadedReport,
+                              {
+                                ...createEmptyScenarioDraft(),
+                                name: headline,
+                                direction: sc.direction === 'Sell' ? 'Sell' : 'Buy',
+                                strategy: stratLabel || '',
+                                strategyId: sc.strategyId,
+                                strategySnapshot: sc.strategySnapshot,
+                                plannedResponse: sc.description || '',
+                                sourceReportId: loadedReport.id,
+                                sourceScenarioId: sc.id,
+                              },
+                              sc
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold text-white bg-emerald-theme hover:bg-emerald-theme-hover cursor-pointer"
+                        >
+                          <TrendingUp className="w-3 h-3" />
+                          <span>Record Trade</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLoadedScenarioExpandedMap((prev) => ({ ...prev, [sc.id]: !isExp }))
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] text-app-secondary hover:text-app-main border border-app bg-app-field cursor-pointer"
+                        >
+                          {isExp ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                          <span>{isExp ? 'Hide' : 'Details'}</span>
+                        </button>
+                      </div>
                     </div>
-                  );
-                })}
-              </div>
+
+                    {isExp && (
+                      <div className="pt-2 border-t border-app/60 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                        {sc.description && (
+                          <div className="p-2 rounded bg-app-field/60 border border-app/50">
+                            <div className="font-bold text-app-secondary mb-0.5">Narrative</div>
+                            <div className="text-app-main whitespace-pre-wrap">{sc.description}</div>
+                          </div>
+                        )}
+                        {sc.entryConditions && (
+                          <div className="p-2 rounded bg-app-field/60 border border-app/50">
+                            <div className="font-bold text-app-secondary mb-0.5">Entry Rules</div>
+                            <div className="text-app-main whitespace-pre-wrap">{sc.entryConditions}</div>
+                          </div>
+                        )}
+                        {sc.invalidationConditions && (
+                          <div className="p-2 rounded bg-app-field/60 border border-app/50">
+                            <div className="font-bold text-app-secondary mb-0.5">Invalidation</div>
+                            <div className="text-app-main whitespace-pre-wrap">{sc.invalidationConditions}</div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+
+  const watchScenariosSection = (
+    <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-app/60">
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-base font-bold text-app-main">
+              Watch Scenarios ({sortedWatchScenarios.length})
+            </h2>
+            {monitoring && (
+              <select
+                aria-label="Sort Live Watch Scenarios"
+                value={scenarioSortMode}
+                onChange={(e) =>
+                  monitoring.updateFeaturePreferences({
+                    scenarioSortMode: e.target.value as 'number' | 'grade_desc',
+                  })
+                }
+                className="px-2 py-1 rounded bg-app-field border border-app text-[11px] font-medium text-app-main cursor-pointer"
+              >
+                <option value="number">Order: Default</option>
+                <option value="grade_desc">Order: Highest Grade</option>
+              </select>
             )}
           </div>
-        )}
-      </section>
+          <p className="text-xs text-app-secondary mt-0.5">
+            Independent Live watch scenarios for {activePair}. Editing or resetting Live never alters source reports.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={openNewScenario}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-theme hover:bg-emerald-theme-hover rounded-lg shadow-2xs cursor-pointer shrink-0"
+        >
+          <Plus className="w-4 h-4" />
+          <span>Add Watch Scenario</span>
+        </button>
+      </div>
 
-      {/* Watch Scenarios Section */}
-      <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-app/60">
-          <div>
-            <h2 className="text-base font-bold text-app-main">
-              Watch Scenarios ({activeInstrument.scenarios.length})
-            </h2>
-            <p className="text-xs text-app-secondary">
-              Monitor planned entry zones, confirmation requirements, and invalidations. Level hits automatically enter awaiting confirmation and never auto-confirm.
-            </p>
-          </div>
+      {sortedWatchScenarios.length === 0 ? (
+        <div className="p-8 text-center border border-dashed border-app rounded-xl bg-app-field/30 space-y-2.5">
+          <Activity className="w-8 h-8 text-app-secondary mx-auto opacity-50" />
+          <div className="text-sm font-bold text-app-main">No {activePair} Watch Scenarios</div>
+          <p className="text-xs text-app-secondary max-w-md mx-auto">
+            Add a watch scenario here or use &ldquo;Copy into Live&rdquo; from a Valid Planned Scenario above.
+          </p>
           <button
             type="button"
             onClick={openNewScenario}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-theme hover:bg-emerald-theme-hover rounded-lg shadow-2xs cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-theme rounded-md cursor-pointer"
           >
-            <Plus className="w-4 h-4" />
-            <span>Add Watch Scenario</span>
+            <Plus className="w-3.5 h-3.5" />
+            <span>Create Watch Scenario</span>
           </button>
         </div>
+      ) : (
+        <div className="space-y-3">
+          {sortedWatchScenarios.map((sc) => {
+            const matchedSourceReport = sc.sourceReportId ? reportsById.get(sc.sourceReportId) : undefined;
+            const matchedSourceScenario =
+              matchedSourceReport && sc.sourceScenarioId
+                ? matchedSourceReport.scenarios?.find((s) => s.id === sc.sourceScenarioId)
+                : undefined;
+            const sourceMeta = matchedSourceScenario ? normalizeScenarioMeta(matchedSourceScenario) : null;
+            const isSourceInvalid = sourceMeta?.validity === 'Invalid';
 
-        {activeInstrument.scenarios.length === 0 ? (
-          <div className="p-8 text-center border border-dashed border-app rounded-xl bg-app-field/30 space-y-2.5">
-            <Activity className="w-8 h-8 text-app-secondary mx-auto opacity-50" />
-            <div className="text-sm font-bold text-app-main">No {activePair} Watch Scenarios</div>
-            <p className="text-xs text-app-secondary max-w-md mx-auto">
-              Add a watch scenario here or use &ldquo;Copy into Live&rdquo; from any Planned Scenario in Analysis or Reports.
-            </p>
-            <button
-              type="button"
-              onClick={openNewScenario}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-theme rounded-md cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Create Watch Scenario</span>
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {activeInstrument.scenarios.map((sc) => (
+            return (
               <div
                 key={sc.id}
                 className={`p-4 rounded-xl border bg-app-secondary/30 space-y-2.5 text-xs ${
-                  sc.status === 'Invalidated'
-                    ? 'border-rose-300/70 dark:border-rose-900/60 opacity-85'
+                  sc.status === 'Invalidated' || isSourceInvalid
+                    ? 'border-rose-300/80 dark:border-rose-900/70'
                     : sc.status === 'Level reached' || sc.status === 'Awaiting confirmation'
                     ? 'border-amber-400/70 dark:border-amber-700/70'
                     : sc.status === 'Confirmed'
@@ -1674,19 +1703,33 @@ export const LiveView: React.FC<LiveViewProps> = ({
                     : 'border-app'
                 }`}
               >
+                {isSourceInvalid && (
+                  <div className="p-2 rounded bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                    <XCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Source scenario marked Invalid — linked price alerts auto-paused.</span>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-start justify-between gap-2 pb-2 border-b border-app/50">
                   <div className="space-y-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-bold text-sm text-app-main">{sc.name}</span>
-                      <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded border uppercase ${
-                          sc.direction === 'Buy'
-                            ? 'bg-emerald-pale text-bullish border-emerald-500/40'
-                            : 'bg-bearish-pale text-bearish border-rose-500/40'
-                        }`}
-                      >
-                        {sc.direction}
-                      </span>
+                      {sourceMeta?.grade && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-pale text-emerald-theme border border-emerald-500/40 font-mono text-[10px] font-bold">
+                          {sourceMeta.grade}
+                        </span>
+                      )}
+                      {sc.direction && (
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded border uppercase ${
+                            sc.direction === 'Buy'
+                              ? 'bg-emerald-pale text-bullish border-emerald-500/40'
+                              : 'bg-bearish-pale text-bearish border-rose-500/40'
+                          }`}
+                        >
+                          {sc.direction}
+                        </span>
+                      )}
                       <span className="text-[11px] font-semibold px-2 py-0.5 rounded border border-app bg-app-main text-app-main">
                         {sc.status}
                       </span>
@@ -1823,13 +1866,12 @@ export const LiveView: React.FC<LiveViewProps> = ({
                 <div className="pt-2 border-t border-app/50 flex flex-wrap items-center justify-between gap-2 text-[11px] text-app-secondary">
                   <div className="flex flex-wrap items-center gap-2">
                     {sc.sourceReportId && (() => {
-                      const matchedSource = reportsById.get(sc.sourceReportId);
                       const wasModifiedAfterCopy = Boolean(
-                        matchedSource && sc.createdAt && matchedSource.updatedAt > sc.createdAt
+                        matchedSourceReport && sc.createdAt && matchedSourceReport.updatedAt > sc.createdAt
                       );
                       return (
                         <div className="flex flex-wrap items-center gap-2">
-                          {matchedSource && onOpenReport ? (
+                          {matchedSourceReport && onOpenReport ? (
                             <button
                               type="button"
                               onClick={() => onOpenReport(sc.sourceReportId!)}
@@ -1841,7 +1883,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
                           ) : (
                             <span>
                               Copied from Report: {sc.sourceReportTitle || sc.sourceReportId}
-                              {!matchedSource && ' (source report deleted — Live copy preserved)'}
+                              {!matchedSourceReport && ' (source report deleted — Live copy preserved)'}
                             </span>
                           )}
                           {wasModifiedAfterCopy && (
@@ -1864,168 +1906,204 @@ export const LiveView: React.FC<LiveViewProps> = ({
                   </button>
                 </div>
               </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+
+  const priceAlertRulesSection = (
+    <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-app/60">
+        <div>
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-emerald-theme" />
+            <h2 className="text-sm font-bold text-app-main">
+              Price Alert Rules ({activePairAlertRules.length})
+            </h2>
+          </div>
+          <p className="text-[11px] text-app-secondary mt-0.5">
+            Evaluate true crossings and zone entries cleanly on fresh public quotes or explicit manual price updates.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={openAddAlertModal}
+          disabled={!monitoring}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-theme hover:bg-emerald-theme-hover rounded-lg shadow-2xs cursor-pointer disabled:opacity-40"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>Add Alert</span>
+        </button>
+      </div>
+
+      {/* Triggered Zone Alerts Banner */}
+      {activeInstrument.alerts.length > 0 && (
+        <div className="p-3 rounded-lg border border-amber-300/70 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/20 space-y-2">
+          <div className="flex items-center gap-2 text-xs font-bold text-app-main">
+            <Bell className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+            <span>Triggered Scenario Alerts ({unacknowledgedAlerts.length} active)</span>
+          </div>
+          <div className="space-y-1.5">
+            {activeInstrument.alerts.slice(0, 6).map((al) => (
+              <div
+                key={al.id}
+                className="flex flex-wrap items-center justify-between gap-2 p-2 rounded bg-app-main border border-app text-xs"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-app-main">{al.title}</span>
+                    <span className="text-[11px] text-app-secondary">
+                      · {new Date(al.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-app-secondary">{al.message}</p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {!al.acknowledged && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateInstrument(activePair, (inst) => ({
+                          ...inst,
+                          alerts: inst.alerts.map((x) => (x.id === al.id ? { ...x, acknowledged: true } : x)),
+                        }))
+                      }
+                      className="px-2 py-0.5 text-[11px] font-semibold bg-emerald-pale text-emerald-theme rounded border border-emerald-500/30 cursor-pointer"
+                    >
+                      Acknowledge
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateInstrument(activePair, (inst) => ({
+                        ...inst,
+                        alerts: inst.alerts.filter((x) => x.id !== al.id),
+                      }))
+                    }
+                    className="p-1 text-app-secondary hover:text-rose-500 rounded cursor-pointer"
+                    title="Dismiss alert"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
             ))}
           </div>
-        )}
-      </section>
+        </div>
+      )}
 
-      {/* Bottom 2-Column Section: Key Levels/Zones + Manual Events/News Watch */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Key Levels & Zones */}
-        <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-3.5">
-          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-app/60">
-            <div className="flex items-center gap-2">
-              <Layers className="w-4 h-4 text-emerald-theme" />
-              <h2 className="text-sm font-bold text-app-main">
-                Key Levels &amp; Zones ({activeInstrument.keyLevels.length})
-              </h2>
-            </div>
-            <button
-              type="button"
-              onClick={openNewLevel}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-theme bg-emerald-pale rounded hover:opacity-90 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Level</span>
-            </button>
-          </div>
-
-          {isLevelEditorOpen && (
-            <form onSubmit={handleSaveLevel} className="p-3 rounded-lg bg-app-secondary/50 border border-emerald-500/40 space-y-2.5 text-xs">
-              {levelError && (
-                <div className="text-rose-600 dark:text-rose-400 font-medium">{levelError}</div>
-              )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input
-                  type="text"
-                  spellCheck
-                  autoCorrect="on"
-                  autoCapitalize="sentences"
-                  value={levelDraft.label}
-                  onChange={(e) => setLevelDraft((p) => ({ ...p, label: e.target.value }))}
-                  placeholder="Label (e.g. Daily Supply POI)"
-                  className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
-                />
-                <input
-                  type="text"
-                  value={levelDraft.price}
-                  onChange={(e) => setLevelDraft((p) => ({ ...p, price: e.target.value }))}
-                  placeholder="Price / range (e.g. 2680.50 - 2685.00)"
-                  className="px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-app-main"
-                />
-                <select
-                  value={levelDraft.type}
-                  onChange={(e) => setLevelDraft((p) => ({ ...p, type: e.target.value as LiveLevelZone['type'] }))}
-                  className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main cursor-pointer"
-                >
-                  {ZONE_TYPES.map((z) => (
-                    <option key={z} value={z}>{z}</option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  value={levelDraft.timeframe || ''}
-                  onChange={(e) => setLevelDraft((p) => ({ ...p, timeframe: e.target.value as TimeframeId | '' }))}
-                  placeholder="Timeframe (e.g. 4H, 1H)"
-                  className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
-                />
-              </div>
-              <input
-                type="text"
-                spellCheck
-                autoCorrect="on"
-                autoCapitalize="sentences"
-                value={levelDraft.notes || ''}
-                onChange={(e) => setLevelDraft((p) => ({ ...p, notes: e.target.value }))}
-                placeholder="Optional note..."
-                className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
-              />
-              {showLevelDiscardConfirm && (
-                <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 flex items-center justify-between gap-2">
-                  <span className="text-amber-900 dark:text-amber-200 font-medium">Discard level changes?</span>
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setShowLevelDiscardConfirm(false)}
-                      className="px-2 py-1 bg-app-main border border-app rounded cursor-pointer"
-                    >
-                      Keep editing
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsLevelEditorOpen(false);
-                        setShowLevelDiscardConfirm(false);
-                      }}
-                      className="px-2 py-1 bg-rose-600 text-white rounded font-semibold cursor-pointer"
-                    >
-                      Discard changes
-                    </button>
+      {activePairAlertRules.length === 0 ? (
+        <p className="text-xs text-app-secondary italic py-2">
+          No price alert rules created for {activePair}. Tap &ldquo;Add Alert&rdquo; to watch a level or price zone.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          {activePairAlertRules.map((rule) => {
+            const linkedSc = rule.linkedScenarioId
+              ? activeInstrument.scenarios.find(
+                  (s) => s.id === rule.linkedScenarioId || s.sourceScenarioId === rule.linkedScenarioId
+                )
+              : undefined;
+            const statusTone =
+              rule.status === 'armed'
+                ? 'bg-emerald-pale text-emerald-theme border-emerald-500/40'
+                : rule.status === 'triggered'
+                ? 'bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 border-amber-400/50'
+                : 'bg-app-field text-app-secondary border-app';
+            return (
+              <div
+                key={rule.id}
+                className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-app-field/50 border border-app text-xs"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-app-main">{rule.label}</span>
+                    <span className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase ${statusTone}`}>
+                      {rule.status}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-app-main border border-app text-[10px] font-medium text-app-secondary">
+                      {rule.source === 'public_rest' ? 'Public Spot' : 'Manual'}
+                    </span>
+                    {rule.planDirection && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-bold uppercase ${
+                          rule.planDirection === 'Buy'
+                            ? 'bg-emerald-pale text-bullish border-emerald-500/40'
+                            : 'bg-bearish-pale text-bearish border-rose-500/40'
+                        }`}
+                      >
+                        Plan: {rule.planDirection}
+                      </span>
+                    )}
+                    {rule.onceOnly && (
+                      <span className="text-[10px] text-app-secondary">· Once only</span>
+                    )}
                   </div>
-                </div>
-              )}
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={handleRequestCloseLevelEditor}
-                  className="px-3 py-1 text-app-secondary hover:text-app-main rounded cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-3 py-1 bg-emerald-theme text-white font-semibold rounded cursor-pointer"
-                >
-                  {editingLevelId ? 'Save Changes' : 'Save Level'}
-                </button>
-              </div>
-            </form>
-          )}
 
-          {activeInstrument.keyLevels.length === 0 ? (
-            <p className="text-xs text-app-secondary italic py-3">
-              No key levels added for {activePair}.
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {activeInstrument.keyLevels.map((lvl: LiveLevelZone) => (
-                <div
-                  key={lvl.id}
-                  className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-app-field/50 border border-app text-xs"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-semibold text-app-main">{lvl.label}</span>
-                      <span className="font-mono font-bold tabular-nums text-emerald-theme">
-                        {lvl.price}
-                      </span>
-                      <span className="text-[11px] text-app-secondary">
-                        · {lvl.type}{lvl.timeframe ? ` · ${lvl.timeframe}` : ''}
-                      </span>
+                  <div className="text-[11px] font-mono text-app-secondary tabular-nums">
+                    {getConditionLabel(rule)}
+                    {linkedSc ? ` · Linked: ${linkedSc.name}` : ''}
+                  </div>
+
+                  {rule.lastTriggeredReason && (
+                    <div className="text-[11px] text-amber-700 dark:text-amber-300 font-medium">
+                      {rule.lastTriggeredReason}
                     </div>
-                    {lvl.notes && <p className="text-[11px] text-app-secondary">{lvl.notes}</p>}
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                  {monitoring && rule.status === 'triggered' && (
                     <button
                       type="button"
-                      onClick={() => openEditLevel(lvl)}
-                      className="p-1 text-app-secondary hover:text-app-main cursor-pointer"
-                      title="Edit level"
+                      onClick={() => monitoring.rearmAlertRule(rule.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-theme text-white text-[11px] font-semibold hover:bg-emerald-theme-hover cursor-pointer"
                     >
-                      <Edit3 className="w-3.5 h-3.5" />
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Rearm</span>
                     </button>
-                    {confirmDeleteLevelId === lvl.id ? (
+                  )}
+                  {monitoring && rule.status !== 'triggered' && (
+                    <button
+                      type="button"
+                      onClick={() => monitoring.togglePauseAlertRule(rule.id)}
+                      className="p-1.5 rounded border border-app bg-app-main text-app-secondary hover:text-app-main cursor-pointer"
+                      title={rule.status === 'paused' ? 'Resume alert rule' : 'Pause alert rule'}
+                    >
+                      {rule.status === 'paused' ? (
+                        <Play className="w-3.5 h-3.5 text-emerald-theme" />
+                      ) : (
+                        <Pause className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openEditAlertModal(rule)}
+                    className="p-1.5 rounded border border-app bg-app-main text-app-secondary hover:text-app-main cursor-pointer"
+                    title="Edit alert rule"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                  </button>
+                  {monitoring &&
+                    (confirmDeleteRuleId === rule.id ? (
                       <div className="inline-flex items-center gap-1 bg-rose-50 dark:bg-rose-950/40 px-1.5 py-0.5 rounded border border-rose-300 text-[10px]">
                         <button
                           type="button"
-                          onClick={() => handleDeleteLevel(lvl.id)}
+                          onClick={async () => {
+                            await monitoring.deleteAlertRule(rule.id);
+                            setConfirmDeleteRuleId(null);
+                          }}
                           className="px-1.5 py-0.5 bg-rose-600 text-white rounded font-bold cursor-pointer"
                         >
                           Delete
                         </button>
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteLevelId(null)}
+                          onClick={() => setConfirmDeleteRuleId(null)}
                           className="px-1 text-app-secondary cursor-pointer"
                         >
                           Cancel
@@ -2034,204 +2112,847 @@ export const LiveView: React.FC<LiveViewProps> = ({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => setConfirmDeleteLevelId(lvl.id)}
-                        className="p-1 text-app-secondary hover:text-rose-500 cursor-pointer"
-                        title="Delete level"
+                        onClick={() => setConfirmDeleteRuleId(rule.id)}
+                        className="p-1.5 rounded border border-app bg-app-main text-app-secondary hover:text-rose-500 cursor-pointer"
+                        title="Delete alert rule"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
-                    )}
-                  </div>
+                    ))}
                 </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+
+  const keyLevelsSection = (
+    <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-3.5">
+      <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-app/60">
+        <div className="flex items-center gap-2">
+          <Layers className="w-4 h-4 text-emerald-theme" />
+          <h2 className="text-sm font-bold text-app-main">
+            Key Levels &amp; Zones ({activeInstrument.keyLevels.length})
+          </h2>
+        </div>
+        <button
+          type="button"
+          onClick={openNewLevel}
+          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-theme bg-emerald-pale rounded hover:opacity-90 cursor-pointer"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>Add Level</span>
+        </button>
+      </div>
+
+      {isLevelEditorOpen && (
+        <form onSubmit={handleSaveLevel} className="p-3 rounded-lg bg-app-secondary/50 border border-emerald-500/40 space-y-2.5 text-xs">
+          {levelError && (
+            <div className="text-rose-600 dark:text-rose-400 font-medium">{levelError}</div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="text"
+              spellCheck
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              value={levelDraft.label}
+              onChange={(e) => setLevelDraft((p) => ({ ...p, label: e.target.value }))}
+              placeholder="Label (e.g. Daily Supply POI)"
+              className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
+            />
+            <input
+              type="text"
+              value={levelDraft.price}
+              onChange={(e) => setLevelDraft((p) => ({ ...p, price: e.target.value }))}
+              placeholder="Price / range (e.g. 2680.50 - 2685.00)"
+              className="px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-app-main"
+            />
+            <select
+              value={levelDraft.type}
+              onChange={(e) => setLevelDraft((p) => ({ ...p, type: e.target.value as LiveLevelZone['type'] }))}
+              className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main cursor-pointer"
+            >
+              {ZONE_TYPES.map((z) => (
+                <option key={z} value={z}>{z}</option>
               ))}
+            </select>
+            <input
+              type="text"
+              value={levelDraft.timeframe || ''}
+              onChange={(e) => setLevelDraft((p) => ({ ...p, timeframe: e.target.value as TimeframeId | '' }))}
+              placeholder="Timeframe (e.g. 4H, 1H)"
+              className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
+            />
+          </div>
+          <input
+            type="text"
+            spellCheck
+            autoCorrect="on"
+            autoCapitalize="sentences"
+            value={levelDraft.notes || ''}
+            onChange={(e) => setLevelDraft((p) => ({ ...p, notes: e.target.value }))}
+            placeholder="Optional note..."
+            className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
+          />
+          {showLevelDiscardConfirm && (
+            <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 flex items-center justify-between gap-2">
+              <span className="text-amber-900 dark:text-amber-200 font-medium">Discard level changes?</span>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowLevelDiscardConfirm(false)}
+                  className="px-2 py-1 bg-app-main border border-app rounded cursor-pointer"
+                >
+                  Keep editing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsLevelEditorOpen(false);
+                    setShowLevelDiscardConfirm(false);
+                  }}
+                  className="px-2 py-1 bg-rose-600 text-white rounded font-semibold cursor-pointer"
+                >
+                  Discard changes
+                </button>
+              </div>
             </div>
           )}
-        </section>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={handleRequestCloseLevelEditor}
+              className="px-3 py-1 text-app-secondary hover:text-app-main rounded cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="px-3 py-1 bg-emerald-theme text-white font-semibold rounded cursor-pointer"
+            >
+              {editingLevelId ? 'Save Changes' : 'Save Level'}
+            </button>
+          </div>
+        </form>
+      )}
 
-        {/* Manual Events & News Watch */}
-        <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-3.5">
-          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-app/60">
-            <div>
-              <div className="flex items-center gap-2">
-                <Calendar className="w-4 h-4 text-emerald-theme" />
-                <h2 className="text-sm font-bold text-app-main">
-                  Manual Events &amp; News Watch ({activeInstrument.events.length})
-                </h2>
+      {activeInstrument.keyLevels.length === 0 ? (
+        <p className="text-xs text-app-secondary italic py-3">
+          No key levels added for {activePair}.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          {activeInstrument.keyLevels.map((lvl: LiveLevelZone) => (
+            <div
+              key={lvl.id}
+              className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-app-field/50 border border-app text-xs"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-semibold text-app-main">{lvl.label}</span>
+                  <span className="font-mono font-bold tabular-nums text-emerald-theme">
+                    {lvl.price}
+                  </span>
+                  <span className="text-[11px] text-app-secondary">
+                    · {lvl.type}{lvl.timeframe ? ` · ${lvl.timeframe}` : ''}
+                  </span>
+                </div>
+                {lvl.notes && <p className="text-[11px] text-app-secondary">{lvl.notes}</p>}
               </div>
-              <p className="text-[11px] text-app-secondary mt-0.5">
-                Manual session &amp; economic catalyst reminders (no external news feed connected).
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openEditLevel(lvl)}
+                  className="p-1 text-app-secondary hover:text-app-main cursor-pointer"
+                  title="Edit level"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </button>
+                {confirmDeleteLevelId === lvl.id ? (
+                  <div className="inline-flex items-center gap-1 bg-rose-50 dark:bg-rose-950/40 px-1.5 py-0.5 rounded border border-rose-300 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteLevel(lvl.id)}
+                      className="px-1.5 py-0.5 bg-rose-600 text-white rounded font-bold cursor-pointer"
+                    >
+                      Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteLevelId(null)}
+                      className="px-1 text-app-secondary cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteLevelId(lvl.id)}
+                    className="p-1 text-app-secondary hover:text-rose-500 cursor-pointer"
+                    title="Delete level"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+
+  const manualEventsSection = (
+    <section className="p-4 sm:p-5 rounded-xl border border-app bg-app-main space-y-3.5">
+      <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-app/60">
+        <div>
+          <div className="flex items-center gap-2">
+            <Calendar className="w-4 h-4 text-emerald-theme" />
+            <h2 className="text-sm font-bold text-app-main">
+              Manual Events &amp; News Watch ({activeInstrument.events.length})
+            </h2>
+          </div>
+          <p className="text-[11px] text-app-secondary mt-0.5">
+            Manual session &amp; economic catalyst reminders (no external news feed connected).
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={openNewEvent}
+          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-theme bg-emerald-pale rounded hover:opacity-90 cursor-pointer shrink-0"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>Add Event</span>
+        </button>
+      </div>
+
+      {isEventEditorOpen && (
+        <form onSubmit={handleSaveEvent} className="p-3 rounded-lg bg-app-secondary/50 border border-emerald-500/40 space-y-2.5 text-xs">
+          {eventError && (
+            <div className="text-rose-600 dark:text-rose-400 font-medium">{eventError}</div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="text"
+              spellCheck
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              value={eventDraft.title}
+              onChange={(e) => setEventDraft((p) => ({ ...p, title: e.target.value }))}
+              placeholder="Event title (e.g. US CPI Release)"
+              className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
+            />
+            <input
+              type="text"
+              value={eventDraft.scheduledTime}
+              onChange={(e) => setEventDraft((p) => ({ ...p, scheduledTime: e.target.value }))}
+              placeholder="Time (e.g. 13:30)"
+              className="px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-app-main"
+            />
+            <select
+              value={eventDraft.impact}
+              onChange={(e) => setEventDraft((p) => ({ ...p, impact: e.target.value as 'High' | 'Medium' | 'Low' }))}
+              className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main cursor-pointer"
+            >
+              <option value="High">High Impact</option>
+              <option value="Medium">Medium Impact</option>
+              <option value="Low">Low Impact</option>
+            </select>
+            <input
+              type="text"
+              value={eventDraft.currencyOrInstrument}
+              onChange={(e) => setEventDraft((p) => ({ ...p, currencyOrInstrument: e.target.value }))}
+              placeholder="Currency (e.g. USD)"
+              className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
+            />
+          </div>
+          <input
+            type="text"
+            spellCheck
+            autoCorrect="on"
+            autoCapitalize="sentences"
+            value={eventDraft.notes || ''}
+            onChange={(e) => setEventDraft((p) => ({ ...p, notes: e.target.value }))}
+            placeholder="Rule / expected volatility note..."
+            className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
+          />
+          {showEventDiscardConfirm && (
+            <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 flex items-center justify-between gap-2">
+              <span className="text-amber-900 dark:text-amber-200 font-medium">Discard event changes?</span>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowEventDiscardConfirm(false)}
+                  className="px-2 py-1 bg-app-main border border-app rounded cursor-pointer"
+                >
+                  Keep editing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEventEditorOpen(false);
+                    setShowEventDiscardConfirm(false);
+                  }}
+                  className="px-2 py-1 bg-rose-600 text-white rounded font-semibold cursor-pointer"
+                >
+                  Discard changes
+                </button>
+              </div>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={handleRequestCloseEventEditor}
+              className="px-3 py-1 text-app-secondary hover:text-app-main rounded cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="px-3 py-1 bg-emerald-theme text-white font-semibold rounded cursor-pointer"
+            >
+              {editingEventId ? 'Save Changes' : 'Save Event'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {activeInstrument.events.length === 0 ? (
+        <p className="text-xs text-app-secondary italic py-3">
+          No manual events recorded for {activePair}.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          {activeInstrument.events.map((ev) => (
+            <div
+              key={ev.id}
+              className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-app-field/50 border border-app text-xs"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-semibold text-app-main">{ev.title}</span>
+                  {ev.scheduledTime && (
+                    <span className="font-mono tabular-nums text-[11px] text-emerald-theme font-semibold">
+                      {ev.scheduledTime}
+                    </span>
+                  )}
+                  <span className="text-[11px] text-app-secondary">
+                    · {ev.impact} · {ev.currencyOrInstrument} · {ev.status}
+                  </span>
+                </div>
+                {ev.notes && <p className="text-[11px] text-app-secondary">{ev.notes}</p>}
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openEditEvent(ev)}
+                  className="p-1 text-app-secondary hover:text-app-main cursor-pointer"
+                  title="Edit event"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </button>
+                {confirmDeleteEventId === ev.id ? (
+                  <div className="inline-flex items-center gap-1 bg-rose-50 dark:bg-rose-950/40 px-1.5 py-0.5 rounded border border-rose-300 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteEvent(ev.id)}
+                      className="px-1.5 py-0.5 bg-rose-600 text-white rounded font-bold cursor-pointer"
+                    >
+                      Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteEventId(null)}
+                      className="px-1 text-app-secondary cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteEventId(ev.id)}
+                    className="p-1 text-app-secondary hover:text-rose-500 cursor-pointer"
+                    title="Delete event"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+
+  const archivesSection = (
+    <section className="rounded-xl border border-app bg-app-main overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setShowArchivesSection((v) => !v)}
+        className="w-full px-4 sm:px-5 py-3 flex items-center justify-between gap-2 text-left bg-app-secondary/50 hover:bg-app-secondary transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-2 text-xs font-bold text-app-main">
+          <Clock className="w-4 h-4 text-emerald-theme" />
+          <span>Previous Live Days (Archives) ({allDailyArchives.length})</span>
+        </div>
+        {showArchivesSection ? (
+          <ChevronUp className="w-4 h-4 text-app-secondary" />
+        ) : (
+          <ChevronDown className="w-4 h-4 text-app-secondary" />
+        )}
+      </button>
+
+      {showArchivesSection && (
+        <div className="p-4 sm:p-5 space-y-3 text-xs border-t border-app">
+          {archiveFeedback && (
+            <div className="p-2.5 rounded bg-emerald-pale border border-emerald-500/40 text-emerald-theme font-medium flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{archiveFeedback}</span>
+            </div>
+          )}
+
+          {allDailyArchives.length === 0 ? (
+            <p className="text-app-secondary italic">
+              No archived Live sessions yet. When a new local calendar day begins, any prior Live session notes, watch scenarios, and levels are retained here automatically.
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {allDailyArchives.map((arch) => {
+                const instCount = Object.values(arch.workspaceSnapshot?.instruments || {}).filter(
+                  (i) =>
+                    Boolean((i.marketConditionSummary || '').trim()) ||
+                    (i.scenarios?.length || 0) > 0 ||
+                    (i.keyLevels?.length || 0) > 0
+                ).length;
+                return (
+                  <div
+                    key={arch.id}
+                    className="p-3 rounded-lg bg-app-field/50 border border-app flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono font-bold text-app-main">{arch.sessionDate}</span>
+                        <span className="text-[11px] text-app-secondary">({arch.timezone})</span>
+                        <span className="text-[11px] text-app-secondary">
+                          · {instCount} active instrument{instCount === 1 ? '' : 's'}
+                        </span>
+                        {arch.savedToJournal && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-pale text-emerald-theme text-[10px] font-semibold">
+                            Saved to Journal
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {onSavePreparationJournal && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => handleSaveArchiveToJournal(arch, 'general')}
+                          className="px-2.5 py-1 rounded border border-app bg-app-main text-app-main hover:bg-app-field font-semibold text-[11px] cursor-pointer"
+                        >
+                          Save session to Journal
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSaveArchiveToJournal(arch, 'daily_reflection')}
+                          className="px-2.5 py-1 rounded bg-emerald-theme text-white hover:bg-emerald-theme-hover font-semibold text-[11px] cursor-pointer"
+                        >
+                          Add daily reflection
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+
+  return (
+    <div className="max-w-6xl mx-auto px-3.5 sm:px-6 py-5 sm:py-7 space-y-6">
+      {/* Page Header, Display Switcher, Info Popover & Instrument Tabs */}
+      <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 pb-4 border-b border-app">
+        <div className="space-y-2 relative">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Activity className="w-6 h-6 text-emerald-theme shrink-0" />
+            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-app-main">
+              Live Workspace
+            </h1>
+            {(() => {
+              const isPublicMode = activeInstrument.quote.mode === 'public_rest' || Boolean(monitoring?.isMonitoringActive);
+              const isActivelyPolling =
+                autoPollPublic ||
+                Boolean(monitoring?.isMonitoringActive && activeInstrument.quote.mode === 'public_rest');
+              const isLiveAndFresh =
+                (activeInstrument.quote.mode === 'public_rest' &&
+                  isActivelyPolling &&
+                  activeInstrument.quote.status === 'fresh' &&
+                  !quoteHealth.stale) ||
+                Boolean(monitoring?.isMonitoringActive && monitoring?.isMonitoringFresh && !quoteHealth.stale);
+
+              const statusLabel = isLiveAndFresh
+                ? 'LIVE'
+                : !isPublicMode
+                ? 'Manual'
+                : quoteHealth.stale
+                ? 'Stale'
+                : 'Paused';
+
+              const pillClass = isLiveAndFresh
+                ? 'bg-emerald-pale text-emerald-theme border-emerald-500/40'
+                : quoteHealth.stale && isPublicMode
+                ? 'bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border-amber-400/50'
+                : 'bg-app-secondary text-app-secondary border-app';
+
+              const dotClass = isLiveAndFresh
+                ? 'bg-emerald-500'
+                : quoteHealth.stale && isPublicMode
+                ? 'bg-amber-500'
+                : 'bg-slate-400 dark:bg-slate-500';
+
+              return (
+                <span
+                  data-testid="live-header-status"
+                  title={
+                    isLiveAndFresh
+                      ? 'Public market feed active and fresh'
+                      : !isPublicMode
+                      ? 'Manual price observation mode (no automatic market feed)'
+                      : quoteHealth.stale
+                      ? `Public market feed ${quoteHealth.label.toLowerCase()}`
+                      : 'Public market feed paused'
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-bold tracking-wide ${pillClass}`}
+                >
+                  <span className="relative inline-flex items-center justify-center w-2 h-2">
+                    {isLiveAndFresh && !isAnimationPaused && (
+                      <span
+                        data-testid="live-header-pulse"
+                        className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75 animate-ping motion-reduce:animate-none"
+                      />
+                    )}
+                    <span className={`relative inline-flex rounded-full h-2 w-2 ${dotClass}`} />
+                  </span>
+                  <span>{statusLabel}</span>
+                </span>
+              );
+            })()}
+            <span className="px-2 py-0.5 rounded bg-app-secondary border border-app text-[11px] font-mono text-app-secondary">
+              {sessionDateLabel} ({sessionTzLabel})
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowInfoDisclosure((v) => !v)}
+              aria-expanded={showInfoDisclosure}
+              aria-label="Live workspace storage and monitoring details"
+              className="p-1 rounded-full text-app-secondary hover:text-emerald-theme hover:bg-app-field border border-transparent hover:border-app cursor-pointer"
+            >
+              <Info className="w-4 h-4" />
+            </button>
+
+            {monitoring && (
+              <div className="inline-flex items-center p-0.5 rounded-lg bg-app-secondary border border-app text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => monitoring.updateFeaturePreferences({ liveView: 'classic' })}
+                  className={`px-2.5 py-1 rounded font-semibold cursor-pointer ${
+                    liveViewMode === 'classic'
+                      ? 'bg-app-main text-app-main shadow-2xs'
+                      : 'text-app-secondary hover:text-app-main'
+                  }`}
+                >
+                  Classic
+                </button>
+                <button
+                  type="button"
+                  onClick={() => monitoring.updateFeaturePreferences({ liveView: 'focus' })}
+                  className={`px-2.5 py-1 rounded font-semibold cursor-pointer ${
+                    liveViewMode === 'focus'
+                      ? 'bg-app-main text-app-main shadow-2xs'
+                      : 'text-app-secondary hover:text-app-main'
+                  }`}
+                >
+                  Focus
+                </button>
+              </div>
+            )}
+          </div>
+
+          {showInfoDisclosure && (
+            <div className="p-3 rounded-lg bg-app-main border border-app shadow-lg text-[11px] text-app-secondary max-w-xl space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <strong className="text-app-main">Local-Only &amp; Foreground Monitoring</strong>
+                <button
+                  type="button"
+                  onClick={() => setShowInfoDisclosure(false)}
+                  aria-label="Close Live monitoring details"
+                  className="p-0.5 text-app-secondary hover:text-app-main cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p>
+                Live workspace sessions roll forward cleanly each local day while keeping previous days in Archives. Data stays on this device (included in JSON backups). Public BTC-USD polls and alert checks operate only while ABMAX Analysis is open in the foreground.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={openNewEvent}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-theme bg-emerald-pale rounded hover:opacity-90 cursor-pointer shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add Event</span>
-            </button>
+          )}
+        </div>
+
+        {/* Instrument Tabs & Quick Actions */}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="inline-flex items-center flex-wrap gap-0.5 p-1 rounded-lg bg-app-secondary border border-app">
+            {enabledInstruments.map((pair) => (
+              <button
+                key={pair}
+                type="button"
+                onClick={() => handleSelectInstrument(pair)}
+                className={`px-3 py-1.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activePair === pair
+                    ? 'bg-emerald-theme text-white shadow-2xs'
+                    : 'text-app-secondary hover:text-app-main'
+                }`}
+              >
+                {pair}
+              </button>
+            ))}
           </div>
 
-          {isEventEditorOpen && (
-            <form onSubmit={handleSaveEvent} className="p-3 rounded-lg bg-app-secondary/50 border border-emerald-500/40 space-y-2.5 text-xs">
-              {eventError && (
-                <div className="text-rose-600 dark:text-rose-400 font-medium">{eventError}</div>
-              )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input
-                  type="text"
-                  spellCheck
-                  autoCorrect="on"
-                  autoCapitalize="sentences"
-                  value={eventDraft.title}
-                  onChange={(e) => setEventDraft((p) => ({ ...p, title: e.target.value }))}
-                  placeholder="Event title (e.g. US CPI Release)"
-                  className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
-                />
-                <input
-                  type="text"
-                  value={eventDraft.scheduledTime}
-                  onChange={(e) => setEventDraft((p) => ({ ...p, scheduledTime: e.target.value }))}
-                  placeholder="Time (e.g. 13:30)"
-                  className="px-2.5 py-1.5 rounded bg-app-main border border-app font-mono tabular-nums text-app-main"
-                />
-                <select
-                  value={eventDraft.impact}
-                  onChange={(e) => setEventDraft((p) => ({ ...p, impact: e.target.value as 'High' | 'Medium' | 'Low' }))}
-                  className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main cursor-pointer"
-                >
-                  <option value="High">High Impact</option>
-                  <option value="Medium">Medium Impact</option>
-                  <option value="Low">Low Impact</option>
-                </select>
-                <input
-                  type="text"
-                  value={eventDraft.currencyOrInstrument}
-                  onChange={(e) => setEventDraft((p) => ({ ...p, currencyOrInstrument: e.target.value }))}
-                  placeholder="Currency (e.g. USD)"
-                  className="px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
-                />
-              </div>
-              <input
-                type="text"
-                spellCheck
-                autoCorrect="on"
-                autoCapitalize="sentences"
-                value={eventDraft.notes || ''}
-                onChange={(e) => setEventDraft((p) => ({ ...p, notes: e.target.value }))}
-                placeholder="Rule / expected volatility note..."
-                className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app text-app-main"
-              />
-              {showEventDiscardConfirm && (
-                <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 flex items-center justify-between gap-2">
-                  <span className="text-amber-900 dark:text-amber-200 font-medium">Discard event changes?</span>
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setShowEventDiscardConfirm(false)}
-                      className="px-2 py-1 bg-app-main border border-app rounded cursor-pointer"
-                    >
-                      Keep editing
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsEventEditorOpen(false);
-                        setShowEventDiscardConfirm(false);
-                      }}
-                      className="px-2 py-1 bg-rose-600 text-white rounded font-semibold cursor-pointer"
-                    >
-                      Discard changes
-                    </button>
-                  </div>
-                </div>
-              )}
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={handleRequestCloseEventEditor}
-                  className="px-3 py-1 text-app-secondary hover:text-app-main rounded cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-3 py-1 bg-emerald-theme text-white font-semibold rounded cursor-pointer"
-                >
-                  {editingEventId ? 'Save Changes' : 'Save Event'}
-                </button>
-              </div>
-            </form>
+          {onLaunchJournalFromTrade && (
+            <button
+              type="button"
+              onClick={() =>
+                onLaunchJournalFromTrade({
+                  targetPhase: 'prep',
+                  mode: 'create',
+                  pair: activePair,
+                })
+              }
+              className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-app-main bg-app-secondary border border-app rounded-lg hover:bg-app-field transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-emerald-theme" />
+              <span>Journal</span>
+            </button>
           )}
 
-          {activeInstrument.events.length === 0 ? (
-            <p className="text-xs text-app-secondary italic py-3">
-              No manual events recorded for {activePair}.
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {activeInstrument.events.map((ev) => (
-                <div
-                  key={ev.id}
-                  className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-app-field/50 border border-app text-xs"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-semibold text-app-main">{ev.title}</span>
-                      {ev.scheduledTime && (
-                        <span className="font-mono tabular-nums text-[11px] text-emerald-theme font-semibold">
-                          {ev.scheduledTime}
-                        </span>
-                      )}
-                      <span className="text-[11px] text-app-secondary">
-                        · {ev.impact} · {ev.currencyOrInstrument} · {ev.status}
-                      </span>
-                    </div>
-                    {ev.notes && <p className="text-[11px] text-app-secondary">{ev.notes}</p>}
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => openEditEvent(ev)}
-                      className="p-1 text-app-secondary hover:text-app-main cursor-pointer"
-                      title="Edit event"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                    </button>
-                    {confirmDeleteEventId === ev.id ? (
-                      <div className="inline-flex items-center gap-1 bg-rose-50 dark:bg-rose-950/40 px-1.5 py-0.5 rounded border border-rose-300 text-[10px]">
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteEvent(ev.id)}
-                          className="px-1.5 py-0.5 bg-rose-600 text-white rounded font-bold cursor-pointer"
-                        >
-                          Delete
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteEventId(null)}
-                          className="px-1 text-app-secondary cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteEventId(ev.id)}
-                        className="p-1 text-app-secondary hover:text-rose-500 cursor-pointer"
-                        title="Delete event"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+          <button
+            type="button"
+            onClick={() => setShowResetInstrumentConfirm((v) => !v)}
+            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-app-secondary hover:text-rose-600 bg-app-secondary border border-app rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title={`Reset only ${activePair} in Live`}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Reset {activePair}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowResetWorkspaceConfirm((v) => !v)}
+            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 border border-rose-300/60 dark:border-rose-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Reset all Live instruments and watchlists"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Reset Live</span>
+          </button>
+        </div>
       </div>
+
+      {/* Inline Reset Confirmations */}
+      {showResetInstrumentConfirm && (
+        <div className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span className="text-rose-800 dark:text-rose-200 font-medium">
+            Clear all {activePair} scenarios, levels, events, alerts, and quote state in Live? Saved Analysis Reports and Journal entries are never affected.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowResetInstrumentConfirm(false)}
+              className="px-3 py-1.5 text-xs font-medium text-app-main bg-app-main border border-app rounded cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleResetCurrentInstrument}
+              className="px-3 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded cursor-pointer"
+            >
+              Confirm Reset {activePair}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showResetWorkspaceConfirm && (
+        <div className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span className="text-rose-800 dark:text-rose-200 font-medium">
+            Reset the entire Live workspace across all configured instruments ({enabledInstruments.join(', ')})? Saved Analysis Reports, Journal entries, and Strategies remain untouched.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowResetWorkspaceConfirm(false)}
+              className="px-3 py-1.5 text-xs font-medium text-app-main bg-app-main border border-app rounded cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleResetEntireLiveWorkspace}
+              className="px-3 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded cursor-pointer"
+            >
+              Confirm Reset Live
+            </button>
+          </div>
+        </div>
+      )}
+
+      {saveError && (
+        <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-300 text-rose-700 dark:text-rose-300 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{saveError}</span>
+        </div>
+      )}
+
+      {/* Saved Trade Feedback Banner */}
+      {tradeSavedFeedback && (
+        <div className="p-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-app-main">
+            <CheckCircle2 className="w-4 h-4 text-emerald-theme shrink-0" />
+            <span>
+              Trade recorded in <strong className="font-bold">{tradeSavedFeedback.reportTitle}</strong>.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            {onLaunchJournalFromTrade && (
+              <button
+                type="button"
+                onClick={() =>
+                  onLaunchJournalFromTrade({
+                    targetPhase: 'inTrade',
+                    mode: 'create',
+                    linkedReportId: tradeSavedFeedback.reportId,
+                    linkedReportTitle: tradeSavedFeedback.reportTitle,
+                    linkedTradeId: tradeSavedFeedback.tradeId,
+                    pair: tradeSavedFeedback.pair,
+                  })
+                }
+                className="px-2.5 py-1 rounded bg-emerald-theme text-white font-semibold hover:bg-emerald-theme-hover cursor-pointer"
+              >
+                Open in Journal
+              </button>
+            )}
+            {onOpenReport && (
+              <button
+                type="button"
+                onClick={() => onOpenReport(tradeSavedFeedback.reportId)}
+                className="px-2.5 py-1 rounded bg-app-main border border-app text-app-main font-semibold hover:bg-app-field cursor-pointer"
+              >
+                View Report
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setTradeSavedFeedback(null)}
+              className="p-1 text-app-secondary hover:text-app-main cursor-pointer"
+              aria-label="Dismiss trade confirmation"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {liveViewMode === 'focus' ? (
+        /* View 2 — Focus: Strict 8-step single-column execution workflow */
+        <div className="max-w-4xl mx-auto space-y-4">
+          {/* 1. Focus Action Strip */}
+          <div className="p-3 rounded-xl border border-app bg-app-secondary/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-semibold text-app-main">
+              <span>Focus Desk · {activePair}</span>
+              <span className="text-app-secondary font-normal">
+                · {activeInstrument.scenarios.length} Scenarios · {activePairAlertRules.length} Alerts
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {onLaunchJournalFromTrade && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onLaunchJournalFromTrade({
+                      targetPhase: 'prep',
+                      mode: 'create',
+                      pair: activePair,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-app-main border border-app font-semibold text-app-main hover:bg-app-field cursor-pointer"
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-emerald-theme" />
+                  <span>Quick Journal</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openAddAlertModal}
+                disabled={!monitoring}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-theme text-white font-semibold hover:bg-emerald-theme-hover cursor-pointer disabled:opacity-40"
+              >
+                <Bell className="w-3.5 h-3.5" />
+                <span>Add Alert</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 2. Price / Quote Card */}
+          {priceFeedSection}
+
+          {/* 3. Market Condition Summary */}
+          {conditionSummarySection}
+
+          {/* 4. Loaded Report Reference (Valid scenarios only) */}
+          {loadedReportSection}
+
+          {/* 5. Watch Scenarios */}
+          {watchScenariosSection}
+
+          {/* 6. Price Alert Rules */}
+          {priceAlertRulesSection}
+
+          {/* 7. Key Levels & Zones */}
+          {keyLevelsSection}
+
+          {/* 8. Manual Events & Daily Archives */}
+          {manualEventsSection}
+          {archivesSection}
+        </div>
+      ) : (
+        /* View 1 — Classic: Default structured desktop grid + shared functional additions */
+        <>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7">{priceFeedSection}</div>
+            <div className="lg:col-span-5">{conditionSummarySection}</div>
+          </div>
+
+          {loadedReportSection}
+          {watchScenariosSection}
+          {priceAlertRulesSection}
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {keyLevelsSection}
+            {manualEventsSection}
+          </div>
+
+          {archivesSection}
+        </>
+      )}
 
       {/* Watch Scenario Add/Edit Modal */}
       {isScenarioModalOpen && (
@@ -2340,7 +3061,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
                     className="w-full px-3 py-2 rounded bg-app-field border border-app text-app-main cursor-pointer"
                   >
                     {CONFIRMATION_TIMEFRAMES.map((tf) => (
-                      <option key={tf} value={tf}>{tf}</option>
+                      <option key={tf} value={tf}>{getTimeframeDisplayLabel(tf)}</option>
                     ))}
                   </select>
                 </div>
@@ -2576,6 +3297,25 @@ export const LiveView: React.FC<LiveViewProps> = ({
           onSaveTrade={handleConfirmSaveLiveTrade}
           onSavePreparationJournal={onSavePreparationJournal}
           userId={userId}
+        />
+      )}
+
+      {/* Price Alert Rule Add/Edit Modal */}
+      {monitoring && (
+        <PriceAlertModal
+          isOpen={isPriceAlertModalOpen}
+          onClose={() => {
+            setIsPriceAlertModalOpen(false);
+            setEditingAlertRule(null);
+          }}
+          pair={activePair}
+          ownerScope={scope}
+          scenarios={activeInstrument.scenarios}
+          keyLevels={activeInstrument.keyLevels}
+          initialRule={editingAlertRule}
+          onSaveRule={async (rule) => {
+            await monitoring.saveAlertRule(rule);
+          }}
         />
       )}
     </div>

@@ -1,0 +1,1165 @@
+#!/usr/bin/env node
+/**
+ * Repeatable Headless Chromium Browser Lifecycle & Upgrade Regression Suite
+ *
+ * Covers:
+ * - Untouched blank form Back / reload isolation (no false Continue Analysis)
+ * - New Save, Update Save, rapid double-tap deduplication, Save as New Report, Retry Save after storage failure
+ * - Back -> Home -> Cold Reload -> Continue Analysis bound identity & unsaved edit preservation
+ * - Nested Scenario Edit -> Cancel -> Discard with 1200ms post-debounce non-resurrection check
+ * - LIFO Escape / Back stack dismissal across SettingsModal + BackupModal
+ * - Live workspace independence (zero "Convert to Report / Trade", Copy into Live isolation, Reset isolation)
+ * - Live Coinbase BTC-USD spot feed HTTP & UI honesty labels + Manual EURUSD/XAUUSD disclosure
+ * - Populated IndexedDB V1 -> V5 upgrade preservation in Chromium
+ *
+ * Usage:
+ *   npm run build && npm run test:e2e
+ * Optional env overrides:
+ *   E2E_BASE_URL=http://127.0.0.1:4179
+ *   PLAYWRIGHT_CORE_PATH=/path/to/playwright-core
+ *   PLAYWRIGHT_CHROMIUM_PATH=/path/to/chromium
+ */
+
+import { createRequire } from 'module';
+import { existsSync } from 'fs';
+import { spawn } from 'child_process';
+import http from 'http';
+import path from 'path';
+
+const require = createRequire(import.meta.url);
+
+function loadPlaywrightChromium() {
+  const candidateModules = [
+    process.env.PLAYWRIGHT_CORE_PATH,
+    'playwright-core',
+    'playwright',
+    '/usr/local/share/bun-global/node_modules/playwright-core',
+  ].filter(Boolean);
+
+  for (const mod of candidateModules) {
+    try {
+      const loaded = require(mod);
+      if (loaded?.chromium) return loaded.chromium;
+    } catch {
+      // Try next candidate
+    }
+  }
+  throw new Error(
+    'Unable to locate playwright-core or playwright. Install playwright or set PLAYWRIGHT_CORE_PATH.'
+  );
+}
+
+function resolveChromiumExecutable(chromium) {
+  const candidates = [
+    process.env.PLAYWRIGHT_CHROMIUM_PATH,
+    '/ms-playwright/chromium_headless_shell-1247/chrome-headless-shell-linux64/chrome-headless-shell',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  try {
+    const defaultPath = chromium.executablePath();
+    if (defaultPath && existsSync(defaultPath)) return defaultPath;
+  } catch {
+    // Fallback below
+  }
+  return undefined;
+}
+
+function assert(cond, msg) {
+  if (!cond) {
+    throw new Error(`ASSERTION FAILED: ${msg}`);
+  }
+  console.log(`[PASS] ${msg}`);
+}
+
+async function waitForServer(url, timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const ok = await new Promise((resolve) => {
+      const req = http.get(url, (res) => {
+        res.resume();
+        resolve(res.statusCode && res.statusCode < 500);
+      });
+      req.on('error', () => resolve(false));
+      req.setTimeout(1000, () => {
+        req.destroy();
+        resolve(false);
+      });
+    });
+    if (ok) return;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`Timed out waiting for preview server at ${url}`);
+}
+
+function startEphemeralPreview(port = 4179) {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (!existsSync(distDir)) {
+    throw new Error('Production build dist/ not found. Run "npm run build" before "npm run test:e2e".');
+  }
+  const proc = spawn(
+    process.execPath,
+    [path.resolve(process.cwd(), 'node_modules/vite/bin/vite.js'), 'preview', '--port', String(port), '--host', '127.0.0.1', '--strictPort'],
+    { stdio: 'ignore', env: process.env }
+  );
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    stop: () => {
+      if (!proc.killed) {
+        proc.kill('SIGTERM');
+      }
+    },
+  };
+}
+
+async function dismissSplash(page) {
+  await page
+    .waitForSelector('div[aria-label="AbMax Analysis Launch Screen"]', {
+      state: 'detached',
+      timeout: 8000,
+    })
+    .catch(() => {});
+  await page.waitForSelector('button:has-text("Start Analysis")', { timeout: 10000 });
+}
+
+async function inspectIDB(page) {
+  return page.evaluate(async () => {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('abmax_analysis_db');
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const version = db.version;
+        const stores = Array.from(db.objectStoreNames);
+        const readAll = (storeName) =>
+          new Promise((res, rej) => {
+            if (!stores.includes(storeName)) return res([]);
+            const tx = db.transaction(storeName, 'readonly');
+            const st = tx.objectStore(storeName);
+            const r = st.getAll();
+            r.onsuccess = () => res(r.result);
+            r.onerror = () => rej(r.error);
+          });
+        Promise.all([
+          readAll('reports'),
+          readAll('draft'),
+          readAll('templates'),
+          readAll('images'),
+          readAll('live_workspace'),
+        ])
+          .then(([reports, drafts, templates, images, liveWorkspaces]) => {
+            db.close();
+            resolve({ version, stores, reports, drafts, templates, images, liveWorkspaces });
+          })
+          .catch((e) => {
+            db.close();
+            reject(e);
+          });
+      };
+    });
+  });
+}
+
+async function run() {
+  const chromium = loadPlaywrightChromium();
+  const executablePath = resolveChromiumExecutable(chromium);
+
+  let serverHandle = null;
+  const baseUrl = process.env.E2E_BASE_URL || (() => {
+    serverHandle = startEphemeralPreview(4179);
+    return serverHandle.baseUrl;
+  })();
+
+  await waitForServer(baseUrl);
+
+  const browser = await chromium.launch({
+    ...(executablePath ? { executablePath } : {}),
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+  });
+
+  const pageErrors = [];
+  const consoleErrors = [];
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+
+    // =========================================================================
+    // SUITE A: Save Lifecycle, Continue/Reload, Nested Cancel & Debounce
+    // =========================================================================
+    const pageA = await context.newPage();
+    pageA.setDefaultTimeout(10000);
+    pageA.on('pageerror', (err) => {
+      console.error('[PAGEERROR pageA]', err.message);
+      pageErrors.push(`pageA: ${err.message}`);
+    });
+    pageA.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    await pageA.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await dismissSplash(pageA);
+
+    // 1. Untouched blank form -> Back -> NO Continue Analysis (even across reload)
+    await pageA.getByRole('button', { name: /Start Analysis/i }).click();
+    await pageA.waitForSelector('input[placeholder*="Optional — name this analysis"]');
+    await pageA.getByRole('button', { name: /^Back$/i }).click();
+    await pageA.waitForSelector('button:has-text("Start Analysis")');
+    assert(
+      (await pageA.locator('button:has-text("Continue Analysis")').count()) === 0,
+      'Untouched blank form does not show false Continue Analysis on Home'
+    );
+
+    await pageA.reload({ waitUntil: 'domcontentloaded' });
+    await dismissSplash(pageA);
+    assert(
+      (await pageA.locator('button:has-text("Continue Analysis")').count()) === 0,
+      'Untouched blank form still shows no Continue Analysis after reload'
+    );
+
+    // 2. New Save + Subsequent Update Save + Double-tap dedupe
+    await pageA.getByRole('button', { name: /Start Analysis/i }).click();
+    const titleInput = pageA.locator('input[placeholder*="Optional — name this analysis"]');
+    await titleInput.fill('E2E First Report');
+    await pageA.waitForTimeout(1000);
+    await pageA.getByRole('button', { name: /^Save$/i }).click();
+    await pageA.waitForTimeout(600);
+
+    let dbState = await inspectIDB(pageA);
+    assert(dbState.reports.length === 1, `New analysis -> Save creates exactly 1 report (got ${dbState.reports.length})`);
+    const id1 = dbState.reports[0].id;
+    assert(dbState.reports[0].title === 'E2E First Report', 'Saved report 1 title matches input');
+
+    await titleInput.fill('E2E First Report Updated');
+    await pageA.waitForTimeout(300);
+    const saveBtn = pageA.getByRole('button', { name: /^Save$/i });
+    await saveBtn.click();
+    await saveBtn.click().catch(() => {});
+    await pageA.waitForTimeout(700);
+
+    dbState = await inspectIDB(pageA);
+    assert(dbState.reports.length === 1, `Subsequent Save + double-tap keeps count at 1 (got ${dbState.reports.length})`);
+    assert(dbState.reports[0].id === id1, 'Subsequent Save updated the exact same report ID');
+    assert(dbState.reports[0].title === 'E2E First Report Updated', 'Updated title persisted in IDB');
+
+    // 3. Back -> Reload -> Continue Analysis restores bound identity
+    await pageA.getByRole('button', { name: /^Back$/i }).click();
+    await pageA.waitForSelector('button:has-text("Continue Analysis")');
+    await pageA.reload({ waitUntil: 'domcontentloaded' });
+    await dismissSplash(pageA);
+    await pageA.getByRole('button', { name: /Continue Analysis/i }).click();
+    await pageA.waitForSelector('input[placeholder*="Optional — name this analysis"]');
+    assert(
+      (await titleInput.inputValue()) === 'E2E First Report Updated',
+      'Continue Analysis after cold reload restores bound report title'
+    );
+
+    // 4. Save as New Report creates distinct ID, leaves original untouched, subsequent Save targets new ID
+    await pageA.getByRole('button', { name: /Save as New Report/i }).click();
+    await pageA.waitForTimeout(700);
+    dbState = await inspectIDB(pageA);
+    assert(dbState.reports.length === 2, `Save as New Report creates 2nd report (got ${dbState.reports.length})`);
+    const rOrig = dbState.reports.find((r) => r.id === id1);
+    const rNew = dbState.reports.find((r) => r.id !== id1);
+    assert(Boolean(rOrig && rNew), 'Distinct original and new report IDs exist in IDB');
+    const id2 = rNew.id;
+
+    await titleInput.fill('E2E Second Copy Edited');
+    await pageA.waitForTimeout(200);
+    await pageA.getByRole('button', { name: /^Save$/i }).click();
+    await pageA.waitForTimeout(700);
+    dbState = await inspectIDB(pageA);
+    assert(dbState.reports.length === 2, 'Subsequent Save after Save as New keeps count at 2');
+    assert(
+      dbState.reports.find((r) => r.id === id1)?.title === 'E2E First Report Updated',
+      'Original report id1 remained untouched'
+    );
+    assert(
+      dbState.reports.find((r) => r.id === id2)?.title === 'E2E Second Copy Edited',
+      'New report id2 updated cleanly'
+    );
+
+    // 5. Unsaved edit on bound report -> Back -> Reload -> Continue -> Save updates bound report
+    await titleInput.fill('E2E Unsaved On Bound');
+    await pageA.getByRole('button', { name: /^Back$/i }).click();
+    await pageA.waitForSelector('button:has-text("Continue Analysis")');
+    await pageA.reload({ waitUntil: 'domcontentloaded' });
+    await dismissSplash(pageA);
+    await pageA.getByRole('button', { name: /Continue Analysis/i }).click();
+    await pageA.waitForSelector('input[placeholder*="Optional — name this analysis"]');
+    assert(
+      (await titleInput.inputValue()) === 'E2E Unsaved On Bound',
+      'Continue Analysis after reload preserved unsaved edit on top of bound report'
+    );
+    await pageA.getByRole('button', { name: /^Save$/i }).click();
+    await pageA.waitForTimeout(700);
+    dbState = await inspectIDB(pageA);
+    assert(dbState.reports.length === 2, 'Saving resumed bound draft updates id2 without duplicating');
+    assert(
+      dbState.reports.find((r) => r.id === id2)?.title === 'E2E Unsaved On Bound',
+      'Bound report id2 updated cleanly after Continue + reload'
+    );
+
+    // 6. Failed save retains entered data and Retry Save succeeds
+    await titleInput.fill('E2E Failed Save Retention');
+    await pageA.evaluate(() => {
+      window.__origPut = IDBObjectStore.prototype.put;
+      window.__failNextReportsPut = true;
+      IDBObjectStore.prototype.put = function (...args) {
+        if (window.__failNextReportsPut && this.name === 'reports') {
+          window.__failNextReportsPut = false;
+          throw new DOMException('Simulated storage failure', 'QuotaExceededError');
+        }
+        return window.__origPut.apply(this, args);
+      };
+    });
+    await pageA.getByRole('button', { name: /^Save$/i }).click();
+    await pageA.waitForSelector('text=Save failed — your analysis is still open', { timeout: 5000 });
+    assert(
+      (await titleInput.inputValue()) === 'E2E Failed Save Retention',
+      'Failed save retains all entered title text in the editor'
+    );
+    await pageA.evaluate(() => {
+      if (window.__origPut) {
+        IDBObjectStore.prototype.put = window.__origPut;
+      }
+    });
+    await pageA.getByRole('button', { name: /Retry Save/i }).click();
+    await pageA.waitForTimeout(700);
+    dbState = await inspectIDB(pageA);
+    assert(
+      dbState.reports.length === 2 && dbState.reports.find((r) => r.id === id2)?.title === 'E2E Failed Save Retention',
+      'Retry Save after failure succeeds cleanly and updates id2'
+    );
+
+    // 7. Nested Scenario Edit -> Cancel -> Discard + 1200ms debounce non-resurrection check
+    await pageA.getByRole('button', { name: /Add Scenario/i }).click();
+    const scenarioDescTextarea = pageA
+      .locator('textarea[placeholder*="Expected narrative and context"]')
+      .first();
+    await scenarioDescTextarea.fill('Saved Baseline Description');
+    await pageA.getByRole('button', { name: /Save Scenario/i }).first().click();
+    await pageA.waitForTimeout(300);
+
+    await pageA.getByRole('button', { name: /Edit Scenario/i }).first().click();
+    await scenarioDescTextarea.fill('UNSAVED_SCENARIO_EDIT_SHOULD_VANISH');
+    await pageA.locator('button:visible').filter({ hasText: /^Cancel$/ }).first().click();
+    await pageA.getByRole('button', { name: /Discard changes/i }).click();
+
+    await pageA.waitForTimeout(1200);
+    await pageA.getByRole('button', { name: /Edit Scenario/i }).first().click();
+    const postCancelDesc = await scenarioDescTextarea.inputValue();
+    assert(
+      postCancelDesc === 'Saved Baseline Description' &&
+        !postCancelDesc.includes('UNSAVED_SCENARIO_EDIT_SHOULD_VANISH'),
+      'Nested Scenario Cancel discarded edits and did NOT resurrect after 1200ms debounce'
+    );
+    await pageA.locator('button:visible').filter({ hasText: /^Cancel$/ }).first().click();
+
+    // Save Scenario baseline into id2
+    await pageA.getByRole('button', { name: /^Save$/i }).click();
+    await pageA.waitForTimeout(500);
+
+    // =========================================================================
+    // SUITE B: LIFO Back Stack, Live Isolation, Real Coinbase Feed, V1->V5 IDB Upgrade
+    // =========================================================================
+    await pageA.evaluate(() => window.scrollTo(0, 0));
+    await pageA.getByRole('button', { name: 'Open navigation menu' }).click();
+    await pageA.waitForSelector('div[role="dialog"][aria-label="Navigation Menu"]');
+    await pageA.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Settings")').click();
+    await pageA.waitForSelector('div[role="dialog"][aria-label="Settings"]');
+    await pageA.getByRole('button', { name: /Export Report Backup/i }).click();
+    await pageA.waitForSelector('div[role="dialog"][aria-label="Backup & Restore Data"]');
+
+    await pageA.keyboard.press('Escape');
+    await pageA.waitForTimeout(150);
+    assert(
+      (await pageA.locator('div[role="dialog"][aria-label="Backup & Restore Data"]').count()) === 0 &&
+        (await pageA.locator('div[role="dialog"][aria-label="Settings"]').count()) === 1,
+      'First Escape closed child BackupModal while keeping parent SettingsModal open (LIFO)'
+    );
+    await pageA.keyboard.press('Escape');
+    await pageA.waitForTimeout(150);
+    assert(
+      (await pageA.locator('div[role="dialog"][aria-label="Settings"]').count()) === 0,
+      'Second Escape closed SettingsModal cleanly'
+    );
+
+    // Copy into Live -> Navigate to Live -> Reset isolation
+    await pageA.getByRole('button', { name: /Copy into Live/i }).first().click();
+    await pageA.waitForSelector('text=Copied to Live', { timeout: 3000 });
+    await pageA.evaluate(() => window.scrollTo(0, 0));
+    await pageA.getByRole('button', { name: 'Open navigation menu' }).click();
+    await pageA.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Live")').click();
+    await pageA.waitForSelector('button:has-text("Reset Live")', { timeout: 5000 });
+
+    const liveBodyText = await pageA.locator('#root').innerText();
+    assert(
+      !/Convert to Report|Convert to Trade/i.test(liveBodyText),
+      'Live workspace has ZERO "Convert to Report / Trade" UI controls'
+    );
+
+    await pageA.getByRole('button', { name: /Reset XAUUSD/i }).click();
+    await pageA.getByRole('button', { name: /Confirm Reset XAUUSD/i }).click();
+    await pageA.waitForTimeout(300);
+    dbState = await inspectIDB(pageA);
+    const rep2AfterReset = dbState.reports.find((r) => r.id === id2);
+    assert(
+      Boolean(
+        dbState.reports.length === 2 &&
+          rep2AfterReset?.scenarios?.length === 1 &&
+          rep2AfterReset.scenarios[0].description === 'Saved Baseline Description'
+      ),
+      'Resetting Live XAUUSD left source Analysis report and scenario completely untouched'
+    );
+
+    // Real Coinbase BTC-USD spot feed check & Manual EURUSD honesty
+    let coinbaseResponse = null;
+    pageA.on('response', async (res) => {
+      if (res.url().includes('api.coinbase.com/v2/prices/BTC-USD/spot')) {
+        try {
+          coinbaseResponse = { status: res.status(), body: await res.json() };
+        } catch {
+          coinbaseResponse = { status: res.status(), body: null };
+        }
+      }
+    });
+
+    await pageA.getByRole('button', { name: /^BTCUSD$/i }).click();
+    await pageA.getByRole('button', { name: /^Public Feed$/i }).click();
+    await pageA.getByRole('button', { name: /Refresh Quote/i }).click();
+    await pageA.waitForTimeout(2500);
+
+    const btcLiveText = await pageA.locator('#root').innerText();
+    console.log('[INFO] Observed Coinbase network result:', JSON.stringify(coinbaseResponse));
+    assert(
+      btcLiveText.includes('Coinbase BTC-USD') &&
+        btcLiveText.includes('Spot (last)') &&
+        btcLiveText.includes('not Exness bid/ask') &&
+        (btcLiveText.includes('Retrieval time:') || btcLiveText.includes('Provider timestamp:')),
+      'BTCUSD Public Feed displays honest Coinbase BTC-USD, Spot (last), not Exness bid/ask, and explicit timestamp labels'
+    );
+    if (coinbaseResponse && coinbaseResponse.status === 200) {
+      assert(
+        Boolean(coinbaseResponse.body?.data?.amount),
+        `Live Coinbase API returned HTTP 200 with BTC-USD spot price: ${coinbaseResponse.body?.data?.amount}`
+      );
+    }
+
+    await pageA.getByRole('button', { name: /^EURUSD$/i }).click();
+    await pageA.waitForTimeout(200);
+    const eurText = await pageA.locator('#root').innerText();
+    assert(
+      eurText.includes('Source: Manual (EURUSD)') && eurText.includes('Quote type: Manual'),
+      'EURUSD defaults to clear Manual labeling without fabricating a live price feed'
+    );
+
+    await pageA.close();
+
+    // Populated IndexedDB V1 -> V5 Upgrade in Chromium
+    const v1Page = await context.newPage();
+    v1Page.setDefaultTimeout(10000);
+    v1Page.on('pageerror', (err) => {
+      console.error('[PAGEERROR v1Page]', err.message);
+      pageErrors.push(`v1Page: ${err.message}`);
+    });
+    await v1Page.goto(`${baseUrl}/abmax-hero.png`, { waitUntil: 'domcontentloaded' });
+    await v1Page.evaluate(async () => {
+      await new Promise((res, rej) => {
+        const del = indexedDB.deleteDatabase('abmax_analysis_db');
+        del.onsuccess = () => res(true);
+        del.onerror = () => rej(del.error);
+        del.onblocked = () => res(true);
+      });
+      await new Promise((res, rej) => {
+        const open = indexedDB.open('abmax_analysis_db', 1);
+        open.onupgradeneeded = () => {
+          const db = open.result;
+          if (!db.objectStoreNames.contains('reports')) db.createObjectStore('reports', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('draft')) db.createObjectStore('draft', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('templates')) db.createObjectStore('templates', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('images')) db.createObjectStore('images', { keyPath: 'id' });
+        };
+        open.onsuccess = () => {
+          const db = open.result;
+          const tx = db.transaction(['reports', 'draft', 'templates', 'images'], 'readwrite');
+          tx.objectStore('reports').put({
+            id: 'v1_rep_1',
+            title: 'Legacy V1 Chromium Report',
+            pair: 'XAUUSD',
+            date: '2025-11-01',
+            createdAt: 1700000000000,
+            updatedAt: 1700000000000,
+            timeframes: {},
+            ocEntries: [],
+            scenarios: [],
+          });
+          tx.objectStore('draft').put({
+            id: 'active_draft',
+            title: 'Legacy V1 Chromium Draft',
+            pair: 'EURUSD',
+            date: '2025-11-02',
+            createdAt: 1700000000000,
+            updatedAt: 1700000000000,
+            timeframes: {},
+            ocEntries: [],
+            scenarios: [],
+          });
+          tx.objectStore('templates').put({
+            id: 'v1_tpl_1',
+            name: 'V1 Legacy Template',
+            pair: 'XAUUSD',
+            timeframes: {},
+            scenarios: [],
+            createdAt: 1700000000000,
+          });
+          tx.objectStore('images').put({
+            id: 'v1_img_1',
+            dataUrl:
+              'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+          });
+          tx.oncomplete = () => {
+            db.close();
+            res(true);
+          };
+          tx.onerror = () => rej(tx.error);
+        };
+        open.onerror = () => rej(open.error);
+      });
+    });
+
+    await v1Page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await dismissSplash(v1Page);
+    await v1Page.waitForTimeout(400);
+    const upgradedDb = await inspectIDB(v1Page);
+    assert(
+      upgradedDb.version === 6,
+      `Chromium IndexedDB V1 upgraded cleanly to version 6 (got ${upgradedDb.version})`
+    );
+    assert(
+      upgradedDb.stores.includes('live_workspace') &&
+        upgradedDb.stores.includes('alert_rules') &&
+        upgradedDb.stores.includes('app_notifications') &&
+        upgradedDb.stores.includes('final_reviews') &&
+        upgradedDb.stores.includes('review_amendments') &&
+        upgradedDb.stores.includes('daily_day_meta') &&
+        upgradedDb.stores.includes('live_daily_archives'),
+      'Upgraded V6 database contains live_workspace and all V6 review/alert/notification stores'
+    );
+    assert(
+      upgradedDb.reports.some((r) => r.id === 'v1_rep_1' && r.title === 'Legacy V1 Chromium Report'),
+      'V1 report survived Chromium IDB V1->V5 upgrade intact'
+    );
+    assert(
+      upgradedDb.drafts.some((d) => d.id === 'active_draft' && d.title === 'Legacy V1 Chromium Draft'),
+      'V1 active_draft survived Chromium IDB V1->V5 upgrade intact'
+    );
+    assert(
+      upgradedDb.templates.some((t) => t.id === 'v1_tpl_1') &&
+        upgradedDb.images.some((im) => im.id === 'v1_img_1'),
+      'V1 template & image survived Chromium IDB V1->V5 upgrade intact'
+    );
+
+    // -------------------------------------------------------------------------
+    // Chromium E2E: Settings -> Instruments + Propagation + Historical Preservation + Reset Gate
+    // -------------------------------------------------------------------------
+    const instContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const instPage = await instContext.newPage();
+    instPage.setDefaultTimeout(10000);
+    instPage.on('pageerror', (err) => {
+      console.error('[PAGEERROR instPage]', err.message);
+      pageErrors.push(`instPage: ${err.message}`);
+    });
+    await instPage.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await dismissSplash(instPage);
+
+    // Open Settings via hamburger drawer
+    await instPage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await instPage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Settings")').click();
+    await instPage.getByRole('dialog', { name: /^Settings$/i }).waitFor({ state: 'visible' });
+
+    // General tab shows Full Account-Data Reset gated cleanly for signed-out / guest users
+    const resetTriggerBtn = instPage.getByRole('button', { name: /Review Full Account Reset/i });
+    await resetTriggerBtn.waitFor({ state: 'visible' });
+    assert(
+      await resetTriggerBtn.isDisabled(),
+      'Chromium Settings -> General disables Full Account Reset button when signed out'
+    );
+
+    // Navigate to Instruments tab and add GBPUSD & US30
+    await instPage.getByRole('button', { name: /^Instruments$/i }).click();
+    const symbolInput = instPage.getByLabel('New instrument symbol');
+    await symbolInput.fill('gbp/usd');
+    await instPage.getByLabel('New instrument category').selectOption('Forex');
+    await instPage.getByRole('button', { name: /^Add Instrument$/i }).click();
+    await instPage.getByRole('button', { name: 'Disable GBPUSD' }).waitFor({ state: 'visible' });
+
+    await symbolInput.fill('US30');
+    await instPage.getByLabel('New instrument category').selectOption('Indices');
+    await instPage.getByRole('button', { name: /^Add Instrument$/i }).click();
+    await instPage.getByRole('button', { name: 'Disable US30' }).waitFor({ state: 'visible' });
+
+    const instrumentsTabText = await instPage.getByRole('dialog', { name: /^Settings$/i }).innerText();
+    assert(
+      instrumentsTabText.includes('XAUUSD') &&
+        instrumentsTabText.includes('EURUSD') &&
+        instrumentsTabText.includes('BTCUSD') &&
+        instrumentsTabText.includes('GBPUSD') &&
+        instrumentsTabText.includes('US30') &&
+        instrumentsTabText.includes('does not imply a live price feed'),
+      'Settings -> Instruments renders defaults, adds normalized custom symbols, and discloses Live feed boundary'
+    );
+    await instPage.getByRole('button', { name: /^Done$/i }).click();
+
+    // Verify GBPUSD & US30 appear in Analysis pair selector and save a GBPUSD report
+    await instPage.getByRole('button', { name: /Start Analysis/i }).click();
+    await instPage.getByLabel('Analysis Pair').waitFor({ state: 'visible' });
+    const pairOptionsText = await instPage.getByLabel('Analysis Pair').innerText();
+    assert(
+      pairOptionsText.includes('GBPUSD') && pairOptionsText.includes('US30'),
+      'Analysis Pair dropdown dynamically includes custom GBPUSD and US30'
+    );
+    await instPage.getByLabel('Analysis Pair').selectOption('GBPUSD');
+    await instPage.getByPlaceholder('Optional — name this analysis').fill('GBPUSD Custom Pair Test');
+    await instPage.getByRole('button', { name: /^Save$/i }).click();
+    await instPage.waitForTimeout(500);
+    await instPage.evaluate(() => window.scrollTo(0, 0));
+    await instPage.getByRole('button', { name: /^Reports$/i }).click();
+    await instPage.getByText('GBPUSD Custom Pair Test').first().waitFor({ state: 'visible' });
+
+    // Check Live tab renders GBPUSD & US30 tabs without fabricating a live feed
+    await instPage.evaluate(() => window.scrollTo(0, 0));
+    await instPage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await instPage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Live")').click();
+    await instPage.getByRole('button', { name: /^GBPUSD$/i }).click();
+    await instPage.waitForTimeout(150);
+    const liveCustomText = await instPage.locator('#root').innerText();
+    assert(
+      liveCustomText.includes('Source: Manual (GBPUSD)') &&
+        liveCustomText.includes('Quote type: Manual'),
+      'Live workspace renders custom GBPUSD tab honestly as Manual observation'
+    );
+
+    // Disable GBPUSD in Settings -> Instruments and verify historical GBPUSD report remains preserved & filterable
+    await instPage.evaluate(() => window.scrollTo(0, 0));
+    await instPage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await instPage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Settings")').click();
+    await instPage.getByRole('button', { name: /^Instruments$/i }).click();
+    await instPage.getByRole('button', { name: 'Disable GBPUSD' }).click();
+    await instPage.getByRole('button', { name: /^Done$/i }).click();
+
+    await instPage.getByRole('button', { name: /^Reports$/i }).click();
+    await instPage.waitForTimeout(200);
+    const filterOptsText = await instPage.getByLabel('Filter reports by instrument').innerText();
+    assert(
+      (await instPage.locator('#root').innerText()).includes('GBPUSD Custom Pair Test') &&
+        filterOptsText.includes('GBPUSD (Historical)'),
+      'Disabling custom GBPUSD preserves historical report intact and keeps it filterable in Reports'
+    );
+
+    await instPage.close();
+    await instContext.close();
+    await v1Page.close();
+
+    // =========================================================================
+    // SUITE C: Stage 1–7 Polish (Mobile 360x780 Header/Theme, Structure, R:R, Journal Phases, Live Record Trade)
+    // =========================================================================
+    const mobileContext = await browser.newContext({ viewport: { width: 360, height: 780 } });
+    const mobilePage = await mobileContext.newPage();
+    mobilePage.setDefaultTimeout(10000);
+    mobilePage.on('pageerror', (err) => {
+      console.error('[PAGEERROR mobilePage]', err.message);
+      pageErrors.push(`mobilePage: ${err.message}`);
+    });
+    await mobilePage.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await dismissSplash(mobilePage);
+
+    const mobileHeaderMetrics = await mobilePage.evaluate(() => {
+      const docOverflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      const navButtons = Array.from(document.querySelectorAll('header nav button')).map((el) => ({
+        text: el.textContent?.trim(),
+        rect: el.getBoundingClientRect(),
+      }));
+      return { docOverflow, navButtons };
+    });
+    assert(
+      !mobileHeaderMetrics.docOverflow &&
+        mobileHeaderMetrics.navButtons.length === 3 &&
+        mobileHeaderMetrics.navButtons.every((b) => b.rect.width > 24 && b.rect.right <= 360),
+      'Mobile 360x780 header renders Home | Analysis | Reports visibly without horizontal overflow'
+    );
+
+    const themeSwitch = mobilePage.locator('header button[role="switch"]');
+    await themeSwitch.waitFor({ state: 'visible' });
+    const initiallyDark = await mobilePage.evaluate(() => document.documentElement.classList.contains('dark'));
+    await themeSwitch.click();
+    await mobilePage.waitForTimeout(150);
+    const afterToggleDark = await mobilePage.evaluate(() => document.documentElement.classList.contains('dark'));
+    assert(
+      afterToggleDark === !initiallyDark,
+      'Header compact Light/Dark switch toggles html.dark immediately on mobile'
+    );
+
+    // Open Settings -> confirm no standalone Theme tab & Light/Dark/System lives in General
+    await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await mobilePage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Settings")').click();
+    const settingsDialog = mobilePage.getByRole('dialog', { name: /^Settings$/i });
+    await settingsDialog.waitFor({ state: 'visible' });
+    const hasStandaloneThemeTab = (await settingsDialog.locator('button').filter({ hasText: /^Theme$/ }).count()) > 0;
+    const generalThemePressed = await settingsDialog
+      .getByRole('button', { name: afterToggleDark ? /^Dark$/i : /^Light$/i })
+      .getAttribute('aria-pressed');
+    assert(
+      !hasStandaloneThemeTab && generalThemePressed === 'true',
+      'Settings removed standalone Theme tab and keeps Light/Dark/System synchronized inside General'
+    );
+    await settingsDialog.getByRole('button', { name: /^System$/i }).click();
+    await mobilePage.keyboard.press('Escape');
+    await mobilePage.waitForTimeout(150);
+    await mobilePage.close();
+    await mobileContext.close();
+
+    // Desktop context for Analysis Structure, Reports->TakeTrade->Journal, and Live->LoadReport->RecordTrade
+    const polishContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const polishPage = await polishContext.newPage();
+    polishPage.setDefaultTimeout(10000);
+    polishPage.on('pageerror', (err) => {
+      console.error('[PAGEERROR polishPage]', err.message);
+      pageErrors.push(`polishPage: ${err.message}`);
+    });
+    await polishPage.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await dismissSplash(polishPage);
+
+    // 1. Analysis: Separate Direction + Confirmation & Equilibrium above Timeframe Note
+    await polishPage.getByRole('button', { name: /Start Analysis/i }).click();
+    await polishPage.getByPlaceholder('Optional — name this analysis').fill('Stage C Polish Report');
+    await polishPage.locator('button[aria-label="Expand Monthly Deep Analysis"]:visible').click();
+    await polishPage.waitForSelector('[data-testid="price-location-Monthly"]', { state: 'visible' });
+
+    const eqVsNoteOrder = await polishPage.evaluate(() => {
+      const eq = document.querySelector('[data-testid="price-location-Monthly"]')?.getBoundingClientRect();
+      const note = document.querySelector('[data-testid="timeframe-note-Monthly"]')?.getBoundingClientRect();
+      return Boolean(eq && note && eq.top < note.top);
+    });
+    assert(eqVsNoteOrder, 'Equilibrium / Price Location renders directly above Timeframe Note');
+
+    // Click Monthly Bias Bearish + Swing/Internal/Fractal Bearish with Swing=Waiting -> Waiting confirmation
+    const monthlySection = polishPage.locator('[data-testid="price-location-Monthly"]').locator('xpath=ancestor::section[1]');
+    const bearishBtns = monthlySection.getByRole('button', { name: /^Bearish$/ });
+    await bearishBtns.nth(0).click();
+    await bearishBtns.nth(1).click();
+    await bearishBtns.nth(2).click();
+    await bearishBtns.nth(3).click();
+    await monthlySection.getByRole('button', { name: /^Waiting$/ }).nth(0).click();
+    await monthlySection.getByRole('button', { name: /^Confirmed$/ }).nth(1).click();
+    await monthlySection.getByRole('button', { name: /^Confirmed$/ }).nth(2).click();
+    await polishPage.waitForTimeout(150);
+    const monthlyTextWaiting = await monthlySection.innerText();
+    assert(
+      monthlyTextWaiting.includes('Waiting confirmation') &&
+        !monthlyTextWaiting.includes('Deep Analysis Aligned'),
+      'Monthly structure in Waiting state displays Waiting confirmation and blocks Deep Analysis Aligned'
+    );
+    await monthlySection.getByRole('button', { name: /^Confirmed$/ }).nth(0).click();
+    await polishPage.waitForTimeout(150);
+    const monthlyTextConfirmed = await monthlySection.innerText();
+    assert(
+      monthlyTextConfirmed.includes('Deep Analysis Aligned (Bearish)'),
+      'Switching Swing Confirmation from Waiting to Confirmed activates Deep Analysis Aligned (Bearish)'
+    );
+    await monthlySection.locator('button[aria-label="Collapse Monthly Deep Analysis"]').last().click();
+
+    await polishPage.getByRole('button', { name: /^Save$/i }).click();
+    await polishPage.waitForTimeout(500);
+
+    // 2. Reports -> Record Trade (Planned R:R + Calculate TP + Setup Validity independent of Loss) -> Add review
+    await polishPage.evaluate(() => window.scrollTo(0, 0));
+    await polishPage.getByRole('button', { name: /^Reports$/i }).click();
+    await polishPage.getByText('Stage C Polish Report').first().waitFor({ state: 'visible' });
+    await polishPage.getByRole('button', { name: /View Details/i }).first().click();
+    const detailsDialog = polishPage.getByRole('dialog', { name: /Analysis Report/i });
+    await detailsDialog.waitFor({ state: 'visible' });
+    await detailsDialog.getByRole('button', { name: /^Record Trade$/i }).click();
+
+    const tradeModal = polishPage.getByRole('dialog', { name: /^Record Trade$/i });
+    await tradeModal.waitFor({ state: 'visible' });
+    await tradeModal.getByRole('button', { name: /^Buy$/i }).click();
+    await tradeModal.getByPlaceholder('e.g. 2680.50').fill('2680.00');
+    await tradeModal.getByPlaceholder('e.g. 2676.00').fill('2675.00');
+    await tradeModal.getByRole('button', { name: /^1:2$/ }).click();
+    const calcTpBtn = tradeModal.getByRole('button', { name: /Calculate TP \(2690\.00\)/i });
+    await calcTpBtn.waitFor({ state: 'visible' });
+    await calcTpBtn.click();
+    assert(
+      (await tradeModal.getByPlaceholder('e.g. 2694.00').inputValue()) === '2690.00',
+      'Planned R:R Calculate TP accurately fills Take Profit (2690.00) on explicit click'
+    );
+
+    // Set Setup Validity = Valid while Outcome = Loss (strictly independent!)
+    await tradeModal.getByRole('button', { name: /^Loss$/ }).click();
+    await tradeModal.getByRole('button', { name: /^Valid$/ }).click();
+    await tradeModal.locator('button[type="submit"]').click();
+    await tradeModal.waitFor({ state: 'detached' });
+
+    const detailsText = await detailsDialog.innerText();
+    assert(
+      detailsText.includes('Valid setup') && detailsText.includes('Loss') && detailsText.includes('1:2'),
+      'Saved trade displays Setup Validity (Valid setup), Outcome (Loss), and Planned R:R (1:2) independently'
+    );
+
+    // Launch Journal directly from Trade Card ("Add review")
+    await detailsDialog.getByRole('button', { name: /Add review/i }).first().click();
+    const journalModal = polishPage.getByRole('dialog', { name: /Journal Entry Editor/i });
+    await journalModal.waitFor({ state: 'visible' });
+    const phase4Expanded = await journalModal
+      .locator('[data-journal-phase="postTrade"] > button')
+      .getAttribute('aria-expanded');
+    assert(
+      phase4Expanded === 'true',
+      'Trade Card review link opens Journal Entry Editor directly on Phase 4 (Review & Discipline)'
+    );
+
+    // Verify 3-mood selection cap in Phase 1 (Daily Preparation)
+    const prepPhaseBtn = journalModal.locator('[data-journal-phase="prep"] > button');
+    if ((await prepPhaseBtn.getAttribute('aria-expanded')) !== 'true') {
+      await prepPhaseBtn.click();
+    }
+    const calmBtn = journalModal.getByRole('button', { name: /Optimal \/ Calm/i });
+    if ((await calmBtn.getAttribute('aria-pressed')) !== 'true') {
+      await calmBtn.click();
+    }
+    await journalModal.getByRole('button', { name: /^Focused$/i }).click();
+    await journalModal.getByRole('button', { name: /^Anxious$/i }).click();
+    await journalModal.getByRole('button', { name: /^Fatigued$/i }).click();
+    const journalModalText = await journalModal.innerText();
+    assert(
+      journalModalText.includes('3 / 3 selected') &&
+        journalModalText.includes('Maximum 3 readiness moods'),
+      'Journal Phase 1 enforces 3-mood cap with clear non-destructive feedback'
+    );
+    await journalModal.getByRole('button', { name: /Close editor/i }).click();
+    const discardConfirmBtn = polishPage.getByRole('button', { name: /Discard changes/i });
+    if (await discardConfirmBtn.count()) {
+      await discardConfirmBtn.click();
+    }
+    await journalModal.waitFor({ state: 'detached' });
+    if (await detailsDialog.count()) {
+      await detailsDialog.getByRole('button', { name: /Back to Reports/i }).click();
+      await detailsDialog.waitFor({ state: 'detached' });
+    }
+
+    // 3. Live -> Load Report Reference -> Record Trade without source mutation or Convert controls
+    await polishPage.evaluate(() => window.scrollTo(0, 0));
+    await polishPage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await polishPage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Live")').click();
+    await polishPage.getByLabel('Load Saved Report in Live').waitFor({ state: 'visible' });
+
+    const reportSelect = polishPage.getByLabel('Load Saved Report in Live');
+    const stageReportOptionVal = await reportSelect.evaluate((sel) => {
+      const opts = Array.from(sel.querySelectorAll('option'));
+      const found = opts.find((o) => o.textContent?.includes('Stage C Polish Report'));
+      return found ? found.value : '';
+    });
+    assert(Boolean(stageReportOptionVal), 'Live Load Report dropdown lists saved Stage C Polish Report');
+    await reportSelect.selectOption(stageReportOptionVal);
+    await polishPage.waitForTimeout(200);
+    const liveLoadedText = await polishPage.locator('#root').innerText();
+    assert(
+      liveLoadedText.includes('Stage C Polish Report') &&
+        !/Convert to Report|Convert to Trade/i.test(liveLoadedText),
+      'Live renders loaded report reference read-only with zero Convert to Report/Trade buttons'
+    );
+
+    await polishPage.close();
+    await polishContext.close();
+
+    // =========================================================================
+    // SUITE D: Display Views, Minimal/Trading Desk Scenarios, Auto Bias + Alerts,
+    //          Live Focus + Price Alerts, Calendar + Final Review & Amendments
+    // =========================================================================
+    const upgradeContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const upgradePage = await upgradeContext.newPage();
+    upgradePage.setDefaultTimeout(10000);
+    upgradePage.on('pageerror', (err) => {
+      console.error('[PAGEERROR upgradePage]', err.message);
+      pageErrors.push(`upgradePage: ${err.message}`);
+    });
+    await upgradePage.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await dismissSplash(upgradePage);
+
+    // 1. Open Settings -> Display & Alerts: configure views, Auto bias, and preview Timezone
+    await upgradePage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await upgradePage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Settings")').click();
+    const upgSettings = upgradePage.getByRole('dialog', { name: /^Settings$/i });
+    await upgSettings.waitFor({ state: 'visible' });
+
+    await upgSettings.getByRole('button', { name: /Display & Alerts/i }).click();
+    await upgSettings.getByText('Display Views').waitFor({ state: 'visible' });
+
+    // Confirm strictly 2 Live views (Classic & Focus, no 3rd view)
+    const liveSectionCount = await upgSettings.locator('button:has-text("View 2 — Focus")').count();
+    const liveSection3Count = await upgSettings.locator('text=Live Workspace').locator('xpath=following-sibling::div[1]//button').count();
+    assert(
+      liveSectionCount === 1 && liveSection3Count === 2,
+      'Settings -> Display & Alerts exposes strictly 2 Live Workspace views (Classic & Focus)'
+    );
+
+    // Select Scenarios: Minimal, Live: Focus, Reports: Calendar, Default Bias: Auto, Sort: Grade desc
+    await upgSettings.locator('button:has-text("View 2 — Minimal")').nth(0).click();
+    await upgSettings.locator('button:has-text("Highest Grade First")').click();
+    await upgSettings.locator('button:has-text("View 2 — Focus")').click();
+    await upgSettings.locator('button:has-text("View 3 — Calendar")').click();
+    await upgSettings.locator('button:has-text("Auto")').first().click();
+
+    // Preview Timezone rollover impact & apply America/New_York
+    await upgSettings.locator('#settings-timezone-select').selectOption('America/New_York');
+    await upgSettings.getByText(/Rollover Impact Preview: America\/New_York/i).waitFor({ state: 'visible' });
+    await upgSettings.getByRole('button', { name: /^Apply Timezone$/i }).click();
+    await upgSettings.getByText('America/New_York').first().waitFor({ state: 'visible' });
+    await upgSettings.getByRole('button', { name: /^Done$/i }).click();
+
+    // 2. Analysis: Auto Bias + Confirmed Alignment Notification + Minimal Scenarios + X Overlay
+    await upgradePage.getByRole('button', { name: /Start Analysis/i }).click();
+    await upgradePage.getByPlaceholder('Optional — name this analysis').fill('Upgrade Suite D Report');
+
+    // Confirm Monthly uses Auto mode and derives Bullish once Swing/Internal/Fractal are Bullish + Confirmed
+    await upgradePage.locator('button[aria-label="Expand Monthly Deep Analysis"]:visible').click();
+    const upgMonthly = upgradePage.locator('[data-testid="price-location-Monthly"]').locator('xpath=ancestor::section[1]');
+    const upgBullishBtns = upgMonthly.getByRole('button', { name: /^Bullish$/ });
+    // nth(0) is overallBias; nth(1..3) are Swing, Internal, Fractal
+    await upgBullishBtns.nth(1).click();
+    await upgBullishBtns.nth(2).click();
+    await upgBullishBtns.nth(3).click();
+    const upgConfirmedBtns = upgMonthly.getByRole('button', { name: /^Confirmed$/ });
+    await upgConfirmedBtns.nth(0).click();
+    await upgConfirmedBtns.nth(1).click();
+    await upgConfirmedBtns.nth(2).click();
+    await upgradePage.waitForTimeout(150);
+    const upgMonthlyText = await upgMonthly.innerText();
+    assert(
+      upgMonthlyText.includes('Deep Analysis Aligned (Bullish)'),
+      'Auto bias mode derives overallBias=Bullish when Swing, Internal, and Fractal are all Bullish Confirmed'
+    );
+    await upgMonthly.locator('button[aria-label="Collapse Monthly Deep Analysis"]').last().click();
+
+    // Align remaining 7 timeframes (Weekly..1M) to Bullish so full alignment notification fires
+    for (const tf of ['Weekly', 'Daily', '4H', '1H', '15M', '5M', '1M']) {
+      const tfSec = upgradePage.locator(`#section-${tf}`);
+      await tfSec.getByRole('button', { name: /^Bullish$/ }).first().click();
+    }
+    await upgradePage.waitForTimeout(250);
+
+    // Check Header Notification Badge appeared cleanly for confirmed_alignment
+    await upgradePage.evaluate(() => window.scrollTo(0, 0));
+    const notifBadge = upgradePage.locator('[data-testid="header-notifications-badge"]');
+    await notifBadge.waitFor({ state: 'visible' });
+    await upgradePage.locator('[data-testid="header-notifications-button"]').click();
+    const notifModal = upgradePage.locator('[data-testid="notification-centre-modal"]');
+    await notifModal.waitFor({ state: 'visible' });
+    assert(
+      (await notifModal.locator('[data-testid="notification-item-confirmed_alignment"]').count()) >= 1,
+      'Notification Centre recorded Confirmed Alignment alert across active timeframes'
+    );
+    await notifModal.getByRole('button', { name: /Open Analysis/i }).first().click();
+    await notifModal.waitFor({ state: 'detached' });
+
+    // Create Scenario 1 in Minimal view (Grade B, Invalid -> diagonal X overlay + excluded from Live picker)
+    await upgradePage.getByRole('button', { name: /Add Scenario/i }).click();
+    await upgradePage.getByLabel('Scenario 1 grade').selectOption('B');
+    await upgradePage.getByRole('button', { name: /^Sell$/i }).first().click();
+    await upgradePage.getByPlaceholder('Write your narrative and plan freely...').first().fill('Invalidated liquidity sweep plan');
+    await upgradePage.getByRole('button', { name: /More details/i }).first().click();
+    await upgradePage.getByRole('button', { name: /^Invalid$/i }).first().click();
+    await upgradePage.getByRole('button', { name: /Save Scenario/i }).first().click();
+    await upgradePage.waitForTimeout(200);
+
+    // Verify red diagonal X SVG overlay exists on saved Invalid scenario
+    assert(
+      (await upgradePage.locator('svg[aria-hidden="true"] line[stroke="#dc2626"]').count()) >= 2,
+      'Saved Invalid scenario renders subtle bold red diagonal X overlay without blocking buttons'
+    );
+
+    // Create Scenario 2 in Minimal view (Grade A+, Valid)
+    await upgradePage.getByRole('button', { name: /Add Scenario/i }).click();
+    await upgradePage.getByLabel('Scenario 2 grade').selectOption('A+');
+    await upgradePage.getByRole('button', { name: /^Buy$/i }).first().click();
+    await upgradePage.getByPlaceholder('Write your narrative and plan freely...').first().fill('Primary A+ continuation setup');
+    await upgradePage.getByRole('button', { name: /More details/i }).first().click();
+    await upgradePage.getByPlaceholder('Confirmation trigger...').first().fill('5M displacement close above FVG');
+    await upgradePage.getByRole('button', { name: /^Valid$/i }).first().click();
+    await upgradePage.getByRole('button', { name: /Save Scenario/i }).first().click();
+    await upgradePage.waitForTimeout(200);
+
+    // Verify Highest Grade First sorting places Scenario 2 (A+) before Scenario 1 (B)
+    const scenariosTextOrder = await upgradePage.getByText(/^Planned Scenarios$/i).locator('xpath=ancestor::div[4]').innerText();
+    assert(
+      scenariosTextOrder.indexOf('Scenario 2') !== -1 &&
+        scenariosTextOrder.indexOf('Scenario 1') !== -1 &&
+        scenariosTextOrder.indexOf('Scenario 2') < scenariosTextOrder.indexOf('Scenario 1'),
+      'Highest Grade First sort orders A+ scenario (Scenario 2) ahead of B scenario (Scenario 1)'
+    );
+
+    await upgradePage.getByRole('button', { name: /^Save$/i }).click();
+    await upgradePage.waitForTimeout(500);
+
+    // Switch Scenarios view to Trading Desk and verify persistence across reload
+    await upgradePage.evaluate(() => window.scrollTo(0, 0));
+    await upgradePage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await upgradePage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Settings")').click();
+    await upgSettings.getByRole('button', { name: /Display & Alerts/i }).click();
+    await upgSettings.locator('button:has-text("View 3 — Trading Desk")').click();
+    await upgSettings.getByRole('button', { name: /^Done$/i }).click();
+
+    await upgradePage.reload({ waitUntil: 'domcontentloaded' });
+    await dismissSplash(upgradePage);
+    await upgradePage.getByRole('button', { name: /Continue Analysis/i }).click();
+    await upgradePage.waitForSelector('text=Planned Scenarios');
+    assert(
+      (await upgradePage.locator('.border-2.border-slate-300, .border-2.border-slate-700').count()) >= 1,
+      'Trading Desk display preference persisted across reload'
+    );
+
+    // 3. Live Focus Mode + Valid-only Report Filter + Manual Price Alert Rule Lifecycle
+    await upgradePage.evaluate(() => window.scrollTo(0, 0));
+    await upgradePage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await upgradePage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Live")').click();
+    await upgradePage.getByText(/Focus Desk · XAUUSD/i).waitFor({ state: 'visible' });
+
+    const upgLivePicker = upgradePage.getByLabel('Load Saved Report in Live');
+    const upgReportVal = await upgLivePicker.evaluate((sel) => {
+      const opt = Array.from(sel.querySelectorAll('option')).find((o) =>
+        o.textContent?.includes('Upgrade Suite D Report')
+      );
+      return opt ? opt.value : '';
+    });
+    assert(Boolean(upgReportVal), 'Live Focus mode lists saved Upgrade Suite D Report');
+    await upgLivePicker.selectOption(upgReportVal);
+    await upgradePage.getByText(/1 non-Valid scenario hidden/i).waitFor({ state: 'visible' });
+
+    // Create manual Price Alert Rule (crosses_above 2685.50) and trigger via Update Price
+    await upgradePage.getByRole('button', { name: /^Add Alert$/i }).first().click();
+    const alertDialog = upgradePage.getByRole('dialog', { name: /Add Price Alert/i });
+    await alertDialog.waitFor({ state: 'visible' });
+    await alertDialog.getByPlaceholder(/Supply Zone Entry/i).fill('XAU NY Breakout');
+    await alertDialog.getByPlaceholder(/2685\.50/i).fill('2685.50');
+    await alertDialog.getByRole('button', { name: /Create Alert/i }).click();
+    await alertDialog.waitFor({ state: 'detached' });
+
+    // Seed baseline below target first (2680.00) then cross above (2690.00)
+    const manualPriceInput = upgradePage.getByPlaceholder('e.g. 2685.50');
+    await manualPriceInput.fill('2680.00');
+    await upgradePage.getByRole('button', { name: /^Update Price$/i }).click();
+    await upgradePage.waitForTimeout(150);
+    await manualPriceInput.fill('2690.00');
+    await upgradePage.getByRole('button', { name: /^Update Price$/i }).click();
+    await upgradePage.waitForTimeout(250);
+
+    const triggeredLiveText = await upgradePage.locator('#root').innerText();
+    assert(
+      triggeredLiveText.includes('XAU NY Breakout') && triggeredLiveText.toLowerCase().includes('triggered'),
+      'Manual quote crossing above target transitions alert rule to triggered'
+    );
+
+    await upgradePage.getByRole('button', { name: /^Rearm$/i }).first().click();
+    await upgradePage.waitForTimeout(150);
+    await upgradePage.locator('button[title="Pause alert rule"]').first().click();
+    await upgradePage.waitForTimeout(150);
+    const pausedLiveText = await upgradePage.locator('#root').innerText();
+    assert(
+      pausedLiveText.toLowerCase().includes('paused'),
+      'Price alert rule cleanly Rearms and Pauses in Live Focus workspace'
+    );
+
+    // Verify price_zone notification in Notification Centre
+    await upgradePage.evaluate(() => window.scrollTo(0, 0));
+    await upgradePage.locator('[data-testid="header-notifications-button"]').click();
+    await notifModal.waitFor({ state: 'visible' });
+    assert(
+      (await notifModal.locator('[data-testid="notification-item-price_zone"]').count()) >= 1,
+      'Notification Centre captured Price Alert trigger event'
+    );
+    await notifModal.getByRole('button', { name: /Close Notification Centre/i }).click();
+    await notifModal.waitFor({ state: 'detached' });
+
+    // 4. Reports Calendar View + Manual Daily P&L + Immutable Final Review + Append-Only Amendment
+    await upgradePage.getByRole('button', { name: /^Reports$/i }).click();
+    await upgradePage.getByRole('button', { name: /^Previous period$/i }).waitFor({ state: 'visible' });
+    await upgradePage.getByRole('button', { name: /^Week$/i }).click();
+    await upgradePage.waitForTimeout(150);
+    await upgradePage.getByRole('button', { name: /^Month$/i }).click();
+    await upgradePage.waitForTimeout(150);
+
+    await upgradePage.getByPlaceholder(/Notes for \d{4}-\d{2}-\d{2}/).fill('Disciplined London wait.');
+    await upgradePage.getByPlaceholder('e.g. 250.00 or -120').fill('325.50');
+    await upgradePage.getByPlaceholder('USD').fill('USD');
+    await upgradePage.getByRole('button', { name: /^Save Day Meta$/i }).click();
+    await upgradePage.waitForTimeout(250);
+    assert(
+      (await upgradePage.locator('#root').innerText()).includes('USD +325.50'),
+      'Calendar day summary shows manually recorded currency-separated Realized P&L (USD +325.50)'
+    );
+
+    // Open FinalReviewModal -> Preview -> Finalize -> Add Append-Only Amendment
+    await upgradePage.getByRole('button', { name: /Finalize Daily Review/i }).click();
+    const reviewModal = upgradePage.getByRole('dialog', { name: /Final daily Review/i });
+    await reviewModal.waitFor({ state: 'visible' });
+    await reviewModal.getByPlaceholder(/Did HTF\/LTF mapping/i).fill('Clear Monthly to 15M Bullish structure');
+    await reviewModal.getByPlaceholder(/What to repeat or refine/i).fill('Wait for 5M displacement before entry');
+    await reviewModal.getByRole('button', { name: /Preview Final Review/i }).click();
+    await reviewModal.getByText(/Preview Immutable Final Review Snapshot/i).waitFor({ state: 'visible' });
+    await reviewModal.getByRole('button', { name: /Finalize & Export PDF/i }).click();
+    await reviewModal.getByText(/Immutable Snapshot/i).waitFor({ state: 'visible' });
+
+    await reviewModal.getByRole('button', { name: /Add Amendment/i }).click();
+    await reviewModal.getByPlaceholder(/Amendment reason/i).fill('Late session note');
+    await reviewModal.getByPlaceholder(/Corrected notes/i).fill('Added NY pullback context without altering frozen metrics');
+    await reviewModal.getByRole('button', { name: /Save Amendment/i }).click();
+    await reviewModal.getByText(/Amendment #1/i).waitFor({ state: 'visible' });
+    await reviewModal.getByRole('button', { name: /^Done$/i }).click();
+    await reviewModal.waitFor({ state: 'detached' });
+
+    // Restore Defaults in Settings -> Display & Alerts and verify Classic restored
+    await upgradePage.evaluate(() => window.scrollTo(0, 0));
+    await upgradePage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await upgradePage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Settings")').click();
+    await upgSettings.getByRole('button', { name: /Display & Alerts/i }).click();
+    await upgSettings.getByRole('button', { name: /Restore Defaults/i }).first().click();
+    await upgSettings.getByRole('button', { name: /^Done$/i }).click();
+
+    // 5. Mobile 360x780 check of Calendar, Live Focus, and Minimal Scenarios (zero overflow)
+    await upgradePage.setViewportSize({ width: 360, height: 780 });
+    await upgradePage.waitForTimeout(150);
+    const calMobileOverflow = await upgradePage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1
+    );
+    assert(!calMobileOverflow, 'Reports Calendar view has zero horizontal overflow at 360x780');
+
+    await upgradePage.getByRole('button', { name: 'Open navigation menu' }).click();
+    await upgradePage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Live")').click();
+    await upgradePage.waitForTimeout(150);
+    const liveMobileOverflow = await upgradePage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1
+    );
+    assert(!liveMobileOverflow, 'Live Focus view has zero horizontal overflow at 360x780');
+
+    await upgradePage.close();
+    await upgradeContext.close();
+
+    assert(
+      pageErrors.length === 0,
+      `Zero uncaught page errors in Chromium (got ${pageErrors.length}: ${JSON.stringify(pageErrors)})`
+    );
+    console.log(`[INFO] Console errors count: ${consoleErrors.length}`);
+    console.log('=== ALL CHROMIUM REGRESSION CHECKS PASSED ===');
+  } finally {
+    await browser.close();
+    if (serverHandle) serverHandle.stop();
+  }
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -29,9 +29,13 @@ import { registerBackHandler } from '../utils/backNavigation';
 
 interface StrategiesSectionProps {
   userId?: string | null;
+  onStrategiesChanged?: () => void;
 }
 
-export const StrategiesSection: React.FC<StrategiesSectionProps> = ({ userId }) => {
+export const StrategiesSection: React.FC<StrategiesSectionProps> = ({
+  userId,
+  onStrategiesChanged,
+}) => {
   const [strategies, setStrategies] = useState<TradingStrategy[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -497,6 +501,8 @@ export const StrategiesSection: React.FC<StrategiesSectionProps> = ({ userId }) 
       setHasDraftNotice(false);
     }
     await loadStrategies();
+    window.dispatchEvent(new CustomEvent('abmax:strategies-updated'));
+    onStrategiesChanged?.();
     setIsEditorOpen(false);
     resetForm();
     setSaveNotice(`Saved strategy "${strategyToSave.name}".`);
@@ -506,6 +512,8 @@ export const StrategiesSection: React.FC<StrategiesSectionProps> = ({ userId }) 
   const handleArchiveToggle = async (strategy: TradingStrategy) => {
     await archiveStrategy(strategy.id, !strategy.isArchived);
     await loadStrategies();
+    window.dispatchEvent(new CustomEvent('abmax:strategies-updated'));
+    onStrategiesChanged?.();
     if (viewingStrategy?.id === strategy.id) {
       setViewingStrategy((prev) =>
         prev ? { ...prev, isArchived: !strategy.isArchived } : null
@@ -518,6 +526,8 @@ export const StrategiesSection: React.FC<StrategiesSectionProps> = ({ userId }) 
     setDeleteConfirmId(null);
     if (viewingStrategy?.id === id) setViewingStrategy(null);
     await loadStrategies();
+    window.dispatchEvent(new CustomEvent('abmax:strategies-updated'));
+    onStrategiesChanged?.();
   };
 
   return (
@@ -782,7 +792,7 @@ export const StrategiesSection: React.FC<StrategiesSectionProps> = ({ userId }) 
           role="dialog"
           aria-modal="true"
           aria-label={`Strategy Details: ${viewingStrategy.name}`}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
           onClick={() => setViewingStrategy(null)}
         >
           <div
@@ -910,7 +920,7 @@ export const StrategiesSection: React.FC<StrategiesSectionProps> = ({ userId }) 
           role="dialog"
           aria-modal="true"
           aria-label={editingStrategyId ? 'Edit Strategy' : 'New Strategy'}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
           onClick={handleRequestCloseEditor}
         >
           <div

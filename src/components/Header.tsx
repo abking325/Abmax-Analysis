@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Moon, Sun } from 'lucide-react';
+import { Bell, Moon, Sun } from 'lucide-react';
 import { NavigationDrawer } from './NavigationDrawer';
 
 export type ActiveView = 'home' | 'analysis' | 'reports' | 'journal' | 'performance' | 'live';
@@ -13,6 +13,8 @@ interface HeaderProps {
   hasUnsavedDraft?: boolean;
   hidden?: boolean;
   isReportDetailsOpen?: boolean;
+  unreadNotificationsCount?: number;
+  onOpenNotifications?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -23,6 +25,8 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleTheme,
   hidden = false,
   isReportDetailsOpen = false,
+  unreadNotificationsCount = 0,
+  onOpenNotifications,
 }) => {
   // Local state tracking whether header is visible (only when on top of page <= 80px)
   const [isVisible, setIsVisible] = useState(true);
@@ -174,8 +178,34 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
           </nav>
 
-          {/* Right: Compact iPhone-style Theme Switch + Hamburger Menu Button */}
-          <div className="flex items-center gap-1 sm:gap-2 shrink-0 z-20">
+          {/* Right: Compact Notification Bell + Theme Switch + Hamburger Menu Button */}
+          <div className="flex items-center gap-0.5 sm:gap-2 shrink-0 z-20">
+            {onOpenNotifications && (
+              <button
+                type="button"
+                tabIndex={buttonTabIndex}
+                onClick={onOpenNotifications}
+                data-testid="header-notifications-button"
+                aria-label={
+                  unreadNotificationsCount > 0
+                    ? `Notifications (${unreadNotificationsCount} unread)`
+                    : 'Notifications'
+                }
+                title="Notifications"
+                className="relative w-9 h-9 sm:w-10 sm:h-10 min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg text-app-secondary hover:text-app-main hover:bg-app-field transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-emerald-500 shrink-0"
+              >
+                <Bell className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+                {unreadNotificationsCount > 0 && (
+                  <span
+                    data-testid="header-notifications-badge"
+                    className="absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-emerald-600 text-white text-[9px] font-bold leading-none flex items-center justify-center shadow-2xs"
+                  >
+                    {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+                  </span>
+                )}
+              </button>
+            )}
+
             {onToggleTheme && (
               <button
                 type="button"
@@ -246,6 +276,8 @@ export const Header: React.FC<HeaderProps> = ({
         activeView={activeView}
         onNavigate={onNavigate}
         onOpenSettings={onOpenSettings}
+        unreadNotificationsCount={unreadNotificationsCount}
+        onOpenNotifications={onOpenNotifications}
       />
     </>
   );

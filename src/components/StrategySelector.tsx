@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { BookMarked, Check, Sparkles } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { BookMarked, Check, Settings, Sparkles } from 'lucide-react';
 import {
   StrategySnapshot,
   TradingStrategy,
@@ -25,6 +25,8 @@ interface StrategySelectorProps {
     strategy: TradingStrategy | StrategySnapshot,
     mode: 'fill-empty' | 'replace'
   ) => void;
+  onManageStrategies?: () => void;
+  showManageShortcut?: boolean;
   label?: string;
   compact?: boolean;
 }
@@ -40,6 +42,8 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
   onChange,
   hasExistingTargetContent = false,
   onApplyStrategyRules,
+  onManageStrategies,
+  showManageShortcut = true,
   label = 'Strategy Used',
   compact = false,
 }) => {
@@ -50,17 +54,24 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
   );
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
 
-  useEffect(() => {
-    let mounted = true;
+  const loadStrategies = useCallback(() => {
     getStrategiesForScope(userId)
-      .then((list) => {
-        if (mounted) setStrategies(list);
-      })
+      .then((list) => setStrategies(list))
       .catch(() => {});
-    return () => {
-      mounted = false;
-    };
   }, [userId]);
+
+  useEffect(() => {
+    loadStrategies();
+    const onUpdated = () => loadStrategies();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('abmax:strategies-updated', onUpdated);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('abmax:strategies-updated', onUpdated);
+      }
+    };
+  }, [loadStrategies]);
 
   useEffect(() => {
     if (!strategyId) {
@@ -169,16 +180,39 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
         >
           {label}
         </label>
-        {canApplyRules && (
-          <button
-            type="button"
-            onClick={handleApplyClick}
-            className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-theme hover:underline cursor-pointer"
-          >
-            <BookMarked className="w-3 h-3" />
-            <span>Apply strategy rules</span>
-          </button>
-        )}
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {canApplyRules && (
+            <button
+              type="button"
+              onClick={handleApplyClick}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-theme hover:underline cursor-pointer"
+            >
+              <BookMarked className="w-3 h-3" />
+              <span>Apply strategy rules</span>
+            </button>
+          )}
+          {showManageShortcut && (
+            <button
+              type="button"
+              data-testid="manage-strategies-shortcut"
+              onClick={() => {
+                if (onManageStrategies) {
+                  onManageStrategies();
+                } else if (typeof window !== 'undefined') {
+                  window.dispatchEvent(
+                    new CustomEvent('abmax:open-settings', {
+                      detail: { tab: 'strategies', elevated: true },
+                    })
+                  );
+                }
+              }}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-app-secondary hover:text-emerald-theme hover:underline cursor-pointer"
+            >
+              <Settings className="w-3 h-3" />
+              <span>Manage Strategies</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <select

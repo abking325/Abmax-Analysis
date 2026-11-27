@@ -81,7 +81,7 @@ export interface WorkingSessionState {
     [key: string]: number | undefined;
   };
   analysisUI?: {
-    expandedTimeframes: Record<TimeframeId, boolean>;
+    expandedTimeframes: Partial<Record<TimeframeId, boolean>>;
     unfinishedOc?: UnfinishedOcDraft;
     unfinishedSupplyDemand?: UnfinishedSupplyDemandDraft;
     unfinishedTfLevels?: Record<string, UnfinishedTfLevelDraft>;

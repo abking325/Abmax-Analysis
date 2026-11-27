@@ -25,7 +25,9 @@ import {
   EyeOff,
   Sliders,
   Info,
-  BookMarked,
+  Loader2,
+  Eye,
+  ExternalLink,
 } from 'lucide-react';
 import {
   DEFAULT_INSTRUMENTS_CONFIG,
@@ -46,6 +48,7 @@ import {
   JournalPreTrade,
   JournalPrep,
   JournalVisibilityConfig,
+  MyJournalContext,
   normalizeInstrumentSymbol,
   normalizeReadinessStates,
   SavedReport,
@@ -55,18 +58,20 @@ import {
 import { registerBackHandler } from '../utils/backNavigation';
 import {
   clearJournalDraft,
+  clearMyJournalDraft,
   deleteJournalEntry,
   getAllJournalEntries,
   getJournalDraft,
+  getMyJournalDraft,
   getScopedContextualSuggestions,
   isJournalEntryOwnedByScope,
   normalizeAccountScope,
   saveJournalDraft,
   saveJournalEntry,
+  saveMyJournalDraft,
   ScopedContextualSuggestions,
 } from '../services/db';
-import { MyJournalSection } from './MyJournalSection';
-import { StrategiesSection } from './StrategiesSection';
+import { ImageViewerModal } from './ImageViewerModal';
 
 const EMOTIONAL_STATES: EmotionalReadiness[] = [
   'Optimal / Calm',
@@ -136,12 +141,45 @@ function loadPersistedOpenPhases(): Record<JournalPhaseKey, boolean> {
   }
 }
 
+const MY_JOURNAL_CONTEXTS: { value: MyJournalContext; label: string; color: string }[] = [
+  { value: 'Before Trading', label: 'Before Trading', color: 'bg-blue-100 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border-blue-300 dark:border-blue-700' },
+  { value: 'During Trading', label: 'During Trading', color: 'bg-amber-100 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700' },
+  { value: 'After Trading', label: 'After Trading', color: 'bg-purple-100 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border-purple-300 dark:border-purple-700' },
+  { value: 'General', label: 'General Reflection', color: 'bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700' },
+  { value: 'No-Trade Day', label: 'No-Trade Day', color: 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700' },
+];
+
+const PERSONAL_NOTE_TAGS = [
+  'Psychology',
+  'Discipline',
+  'Milestone',
+  'Rule to Remember',
+  'Weekend Reflection',
+  'Mindset',
+  'Risk Management',
+  'Patience',
+  'Daily Routine',
+];
+
+function isPersonalNoteEntry(e: Pick<JournalEntry, 'entryType'>): boolean {
+  return e.entryType === 'my-journal' || (e.entryType as string) === 'my_journal';
+}
+
 interface JournalViewProps {
   reportsList: SavedReport[];
   onOpenReport?: (reportId: string) => void;
   userId?: string | null;
   journalVisibilityConfig?: JournalVisibilityConfig;
-  onOpenSettings?: (tab?: 'general' | 'journal_visibility' | 'performance_visibility' | 'admin' | 'instruments') => void;
+  onOpenSettings?: (
+    tab?:
+      | 'general'
+      | 'display_workflow'
+      | 'strategies'
+      | 'journal_visibility'
+      | 'performance_visibility'
+      | 'admin'
+      | 'instruments'
+  ) => void;
   instrumentsConfig?: InstrumentsConfig;
   journalLaunchRequest?: JournalLaunchContext | null;
   onConsumeJournalLaunchRequest?: () => void;
@@ -157,13 +195,8 @@ export const JournalView: React.FC<JournalViewProps> = ({
   journalLaunchRequest,
   onConsumeJournalLaunchRequest,
 }) => {
-  const [mainJournalTab, setMainJournalTab] = useState<'trading-journal' | 'my-journal' | 'strategies'>('trading-journal');
-
-  useEffect(() => {
-    if (mainJournalTab === 'my-journal' && journalVisibilityConfig.myJournal === false) {
-      setMainJournalTab('trading-journal');
-    }
-  }, [mainJournalTab, journalVisibilityConfig.myJournal]);
+  const [composerMode, setComposerMode] = useState<'structured' | 'personal'>('structured');
+  const [showStorageInfoPopover, setShowStorageInfoPopover] = useState(false);
 
   // Check if every journal section is hidden
   const isAllHidden = useMemo(() => {
@@ -175,10 +208,12 @@ export const JournalView: React.FC<JournalViewProps> = ({
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const [confirmDeleteEntryId, setConfirmDeleteEntryId] = useState<string | null>(null);
+  const [activeViewerImage, setActiveViewerImage] = useState<{ url: string; title: string } | null>(null);
   const originalSnapshotRef = useRef<string>('');
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
+  const [entryTypeFilter, setEntryTypeFilter] = useState<'all' | 'trading' | 'personal'>('all');
   const [selectedPair, setSelectedPair] = useState<string>('all');
   const [selectedSession, setSelectedSession] = useState<string>('all');
   const [selectedRuleStatus, setSelectedRuleStatus] = useState<string>('all');
@@ -262,6 +297,21 @@ export const JournalView: React.FC<JournalViewProps> = ({
   });
 
   const [generalNotes, setGeneralNotes] = useState('');
+
+  // Quick Personal Note composer state (within unified New Journal Entry modal)
+  const [personalContent, setPersonalContent] = useState('');
+  const [personalContext, setPersonalContext] = useState<MyJournalContext>('General');
+  const [personalMood, setPersonalMood] = useState<EmotionalReadiness | ''>('');
+  const [personalTags, setPersonalTags] = useState<string[]>([]);
+  const [personalCustomTagInput, setPersonalCustomTagInput] = useState('');
+  const [personalImageUrl, setPersonalImageUrl] = useState<string | null>(null);
+  const [personalLinkedReportId, setPersonalLinkedReportId] = useState('');
+  const [personalSavingStatus, setPersonalSavingStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [hasPersonalDraftNotice, setHasPersonalDraftNotice] = useState(false);
+  const [activePersonalDraft, setActivePersonalDraft] = useState<Partial<JournalEntry> | null>(null);
+  const isSavingRef = useRef(false);
+
   const [openPhases, setOpenPhases] = useState<Record<JournalPhaseKey, boolean>>(() => loadPersistedOpenPhases());
   const [hasDraftNotice, setHasDraftNotice] = useState(false);
   const [moodCapWarning, setMoodCapWarning] = useState<string | null>(null);
@@ -338,15 +388,20 @@ export const JournalView: React.FC<JournalViewProps> = ({
   const latestDraftStateRef = useRef<{
     isEditorOpen: boolean;
     editingEntryId: string | null;
+    composerMode: 'structured' | 'personal';
     payload: Partial<JournalEntry>;
+    personalPayload: Partial<JournalEntry>;
   }>({
     isEditorOpen: false,
     editingEntryId: null,
+    composerMode: 'structured',
     payload: {},
+    personalPayload: {},
   });
   latestDraftStateRef.current = {
     isEditorOpen,
     editingEntryId,
+    composerMode,
     payload: {
       title,
       date,
@@ -364,12 +419,26 @@ export const JournalView: React.FC<JournalViewProps> = ({
       reflection,
       generalNotes,
     },
+    personalPayload: {
+      title,
+      generalNotes: personalContent,
+      date,
+      time,
+      entryType: 'my-journal',
+      myJournalContext: personalContext,
+      prep: personalMood
+        ? { sessionIntention: '', readinessState: personalMood, prioritizedRules: [], dailyPlanNotes: '' }
+        : undefined,
+      tags: personalTags,
+      imageUrl: personalImageUrl || undefined,
+      linkedReportId: personalLinkedReportId || undefined,
+    },
   };
 
   // Coordinated account switch & destination draft loader:
   // 1) Flush any pending changes to the previous owner's scope
   // 2) Clear only visible editor state
-  // 3) Load the destination account's own draft
+  // 3) Load the destination account's own structured & personal note drafts
   const prevUserRef = useRef(userId);
   useEffect(() => {
     let isMounted = true;
@@ -383,7 +452,15 @@ export const JournalView: React.FC<JournalViewProps> = ({
           draftDebounceRef.current = null;
         }
         const snap = latestDraftStateRef.current;
-        if (
+        if (snap.composerMode === 'personal') {
+          if (
+            hasPendingDebounceRef.current ||
+            (snap.isEditorOpen && !snap.editingEntryId && (snap.personalPayload.title || snap.personalPayload.generalNotes))
+          ) {
+            hasPendingDebounceRef.current = false;
+            await saveMyJournalDraft(snap.personalPayload, prevScope).catch(() => {});
+          }
+        } else if (
           hasPendingDebounceRef.current ||
           (snap.isEditorOpen && !snap.editingEntryId && (snap.payload.title || snap.payload.generalNotes))
         ) {
@@ -398,12 +475,18 @@ export const JournalView: React.FC<JournalViewProps> = ({
         prevUserRef.current = userId;
       }
 
-      const draft = await getJournalDraft(userId);
+      const [draft, personalDraft] = await Promise.all([
+        getJournalDraft(userId),
+        getMyJournalDraft(userId),
+      ]);
       if (!isMounted) return;
-      if (draft && Object.keys(draft).length > 0) {
-        setHasDraftNotice(true);
+      setHasDraftNotice(Boolean(draft && Object.keys(draft).length > 0));
+      if (personalDraft && (personalDraft.title || personalDraft.generalNotes)) {
+        setActivePersonalDraft(personalDraft);
+        setHasPersonalDraftNotice(true);
       } else {
-        setHasDraftNotice(false);
+        setActivePersonalDraft(null);
+        setHasPersonalDraftNotice(false);
       }
     };
 
@@ -414,8 +497,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
     };
   }, [userId]);
 
-  // Auto-save draft when creating a new entry, bound strictly to the active account scope
-  // Do NOT clobber new-entry draft when editing an existing saved entry.
+  // Auto-save structured or personal note draft when creating a new entry, bound strictly to the active account scope
   useEffect(() => {
     if (!isEditorOpen || editingEntryId) return;
 
@@ -425,10 +507,38 @@ export const JournalView: React.FC<JournalViewProps> = ({
 
     hasPendingDebounceRef.current = true;
     const targetUserId = userId; // capture current scope at time of keystroke
+    if (composerMode === 'personal') {
+      setPersonalSavingStatus('saving');
+    }
 
     draftDebounceRef.current = setTimeout(async () => {
       // Guard against delayed write if account switched during debounce
       if (normalizeAccountScope(currentUserIdRef.current) !== normalizeAccountScope(targetUserId)) {
+        return;
+      }
+      if (composerMode === 'personal') {
+        try {
+          const personalDraftPayload: Partial<JournalEntry> = {
+            title,
+            generalNotes: personalContent,
+            date,
+            time,
+            entryType: 'my-journal',
+            myJournalContext: personalContext,
+            prep: personalMood
+              ? { sessionIntention: '', readinessState: personalMood, prioritizedRules: [], dailyPlanNotes: '' }
+              : undefined,
+            tags: personalTags,
+            imageUrl: personalImageUrl || undefined,
+            linkedReportId: personalLinkedReportId || undefined,
+          };
+          await saveMyJournalDraft(personalDraftPayload, targetUserId);
+          setActivePersonalDraft(personalDraftPayload);
+          hasPendingDebounceRef.current = false;
+          setPersonalSavingStatus('saved');
+        } catch {
+          setPersonalSavingStatus('error');
+        }
         return;
       }
       const draftPayload: Partial<JournalEntry> = {
@@ -450,7 +560,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
       };
       await saveJournalDraft(draftPayload, targetUserId);
       hasPendingDebounceRef.current = false;
-    }, 1000);
+    }, 900);
 
     return () => {
       if (draftDebounceRef.current) {
@@ -460,6 +570,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
   }, [
     isEditorOpen,
     editingEntryId,
+    composerMode,
     title,
     date,
     time,
@@ -475,10 +586,17 @@ export const JournalView: React.FC<JournalViewProps> = ({
     postTrade,
     reflection,
     generalNotes,
+    personalContent,
+    personalContext,
+    personalMood,
+    personalTags,
+    personalImageUrl,
+    personalLinkedReportId,
     userId,
   ]);
 
   const serializeEditorState = (vals: {
+    composerMode: 'structured' | 'personal';
     title: string;
     date: string;
     time: string;
@@ -494,9 +612,15 @@ export const JournalView: React.FC<JournalViewProps> = ({
     postTrade: JournalPostTrade;
     reflection: JournalDailyReflection;
     generalNotes: string;
+    personalContent: string;
+    personalContext: MyJournalContext;
+    personalMood: EmotionalReadiness | '';
+    personalTags: string[];
+    personalImageUrl: string | null;
+    personalLinkedReportId: string;
   }) => JSON.stringify(vals);
 
-  const resetForm = () => {
+  const resetForm = (mode: 'structured' | 'personal' = 'structured') => {
     const todayStr = new Date().toISOString().slice(0, 10);
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
     const defaultPrep: JournalPrep = {
@@ -542,12 +666,13 @@ export const JournalView: React.FC<JournalViewProps> = ({
       noTradesDay: false,
     };
     const defaultPair = getEnabledInstrumentSymbols(instrumentsConfig)[0] || 'XAUUSD';
+    setComposerMode(mode);
     setTitle('');
     setDate(todayStr);
     setTime(timeStr);
     setSession('London');
     setPair(defaultPair);
-    setEntryType('general');
+    setEntryType(mode === 'personal' ? 'my-journal' : 'general');
     setLinkedScenarioId('');
     setLinkedScenarioLabel('');
     setLinkedTradeId('');
@@ -557,16 +682,26 @@ export const JournalView: React.FC<JournalViewProps> = ({
     setPostTrade(defaultPostTrade);
     setReflection(defaultReflection);
     setGeneralNotes('');
+    setPersonalContent('');
+    setPersonalContext('General');
+    setPersonalMood('');
+    setPersonalTags([]);
+    setPersonalCustomTagInput('');
+    setPersonalImageUrl(null);
+    setPersonalLinkedReportId('');
+    setPersonalSavingStatus('idle');
+    setFormError(null);
     setEditingEntryId(null);
     setMoodCapWarning(null);
     setShowDiscardConfirm(false);
     return {
+      composerMode: mode,
       title: '',
       date: todayStr,
       time: timeStr,
       session: 'London' as TradingSession,
       pair: defaultPair as TradingPair,
-      entryType: 'general' as JournalEntryType,
+      entryType: (mode === 'personal' ? 'my-journal' : 'general') as JournalEntryType,
       linkedScenarioId: '',
       linkedScenarioLabel: '',
       linkedTradeId: '',
@@ -576,11 +711,17 @@ export const JournalView: React.FC<JournalViewProps> = ({
       postTrade: defaultPostTrade,
       reflection: defaultReflection,
       generalNotes: '',
+      personalContent: '',
+      personalContext: 'General' as MyJournalContext,
+      personalMood: '' as EmotionalReadiness | '',
+      personalTags: [] as string[],
+      personalImageUrl: null as string | null,
+      personalLinkedReportId: '',
     };
   };
 
-  const openNewEntry = () => {
-    const initialVals = resetForm();
+  const openNewEntry = (initialMode: 'structured' | 'personal' = 'structured') => {
+    const initialVals = resetForm(initialMode);
     originalSnapshotRef.current = serializeEditorState(initialVals);
     refreshSuggestions(userId).catch(() => {});
     setIsEditorOpen(true);
@@ -588,6 +729,49 @@ export const JournalView: React.FC<JournalViewProps> = ({
 
   const openEditEntry = (entry: JournalEntry, focusPhase?: JournalPhaseKey) => {
     const clonedEntry: JournalEntry = JSON.parse(JSON.stringify(entry));
+    if (isPersonalNoteEntry(clonedEntry)) {
+      const base = resetForm('personal');
+      const nextTitle = clonedEntry.title || '';
+      const nextContent = clonedEntry.generalNotes || '';
+      const nextDate = clonedEntry.date || new Date().toISOString().slice(0, 10);
+      const nextTime = clonedEntry.time || '';
+      const nextCtx = clonedEntry.myJournalContext || 'General';
+      const nextMood = clonedEntry.prep?.readinessState || '';
+      const nextTags = clonedEntry.tags ? [...clonedEntry.tags] : [];
+      const nextImg = clonedEntry.imageUrl || null;
+      const nextLinked = clonedEntry.linkedReportId || '';
+
+      setEditingEntryId(clonedEntry.id);
+      setComposerMode('personal');
+      setEntryType('my-journal');
+      setTitle(nextTitle);
+      setPersonalContent(nextContent);
+      setDate(nextDate);
+      setTime(nextTime);
+      setPersonalContext(nextCtx);
+      setPersonalMood(nextMood);
+      setPersonalTags(nextTags);
+      setPersonalImageUrl(nextImg);
+      setPersonalLinkedReportId(nextLinked);
+      originalSnapshotRef.current = serializeEditorState({
+        ...base,
+        composerMode: 'personal',
+        entryType: 'my-journal',
+        title: nextTitle,
+        date: nextDate,
+        time: nextTime,
+        personalContent: nextContent,
+        personalContext: nextCtx,
+        personalMood: nextMood,
+        personalTags: nextTags,
+        personalImageUrl: nextImg,
+        personalLinkedReportId: nextLinked,
+      });
+      setIsEditorOpen(true);
+      return;
+    }
+
+    const base = resetForm('structured');
     const rawPrep = clonedEntry.prep || {
       sessionIntention: '',
       readinessState: 'Optimal / Calm',
@@ -648,6 +832,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
     const nextTradeId = clonedEntry.linkedTradeId || entryPreTrade.linkedTradeId || entryPostTrade.tradeId || '';
 
     setEditingEntryId(clonedEntry.id);
+    setComposerMode('structured');
     setTitle(entryTitle);
     setDate(entryDate);
     setTime(entryTime);
@@ -666,6 +851,8 @@ export const JournalView: React.FC<JournalViewProps> = ({
     setMoodCapWarning(null);
     setShowDiscardConfirm(false);
     originalSnapshotRef.current = serializeEditorState({
+      ...base,
+      composerMode: 'structured',
       title: entryTitle,
       date: entryDate,
       time: entryTime,
@@ -693,7 +880,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
     const draft = await getJournalDraft(userId);
     if (!draft) return;
     const clonedDraft: Partial<JournalEntry> = JSON.parse(JSON.stringify(draft));
-    const base = resetForm();
+    const base = resetForm('structured');
     const nextTitle = clonedDraft.title ?? base.title;
     const nextDate = clonedDraft.date ?? base.date;
     const nextTime = clonedDraft.time ?? base.time;
@@ -716,6 +903,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
     const nextScenLabel = clonedDraft.linkedScenarioLabel || '';
     const nextTrdId = clonedDraft.linkedTradeId || '';
 
+    setComposerMode('structured');
     setTitle(nextTitle);
     setDate(nextDate);
     setTime(nextTime);
@@ -732,6 +920,8 @@ export const JournalView: React.FC<JournalViewProps> = ({
     setReflection(nextReflection);
     setGeneralNotes(nextNotes);
     originalSnapshotRef.current = serializeEditorState({
+      ...base,
+      composerMode: 'structured',
       title: nextTitle,
       date: nextDate,
       time: nextTime,
@@ -752,6 +942,49 @@ export const JournalView: React.FC<JournalViewProps> = ({
     setIsEditorOpen(true);
   };
 
+  const handleApplyPersonalDraft = () => {
+    if (!activePersonalDraft) return;
+    const cloned = JSON.parse(JSON.stringify(activePersonalDraft)) as Partial<JournalEntry>;
+    const base = resetForm('personal');
+    const nextTitle = cloned.title ?? base.title;
+    const nextContent = cloned.generalNotes ?? base.personalContent;
+    const nextDate = cloned.date ?? base.date;
+    const nextTime = cloned.time ?? base.time;
+    const nextCtx = cloned.myJournalContext ?? base.personalContext;
+    const nextMood = cloned.prep?.readinessState ?? base.personalMood;
+    const nextTags = cloned.tags ? [...cloned.tags] : base.personalTags;
+    const nextImg = cloned.imageUrl ?? base.personalImageUrl;
+    const nextLinked = cloned.linkedReportId ?? base.personalLinkedReportId;
+
+    setComposerMode('personal');
+    setEntryType('my-journal');
+    setTitle(nextTitle);
+    setPersonalContent(nextContent);
+    setDate(nextDate);
+    setTime(nextTime);
+    setPersonalContext(nextCtx);
+    setPersonalMood(nextMood);
+    setPersonalTags(nextTags);
+    setPersonalImageUrl(nextImg);
+    setPersonalLinkedReportId(nextLinked);
+    originalSnapshotRef.current = serializeEditorState({
+      ...base,
+      composerMode: 'personal',
+      entryType: 'my-journal',
+      title: nextTitle,
+      date: nextDate,
+      time: nextTime,
+      personalContent: nextContent,
+      personalContext: nextCtx,
+      personalMood: nextMood,
+      personalTags: nextTags,
+      personalImageUrl: nextImg,
+      personalLinkedReportId: nextLinked,
+    });
+    setHasPersonalDraftNotice(false);
+    setIsEditorOpen(true);
+  };
+
   // Handle cross-feature launch context (e.g. from Trade Card -> In-Trade Mindset / Post-Trade Review / View Linked)
   const lastConsumedLaunchIdRef = useRef<number | null>(null);
   useEffect(() => {
@@ -759,7 +992,6 @@ export const JournalView: React.FC<JournalViewProps> = ({
       return;
     }
     lastConsumedLaunchIdRef.current = journalLaunchRequest.requestId;
-    setMainJournalTab('trading-journal');
 
     if (journalLaunchRequest.mode === 'view_linked' && journalLaunchRequest.filterTradeId) {
       setFilterTradeId(journalLaunchRequest.filterTradeId);
@@ -843,6 +1075,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
 
   const isEditorDirty = () => {
     const current = serializeEditorState({
+      composerMode,
       title,
       date,
       time,
@@ -858,6 +1091,12 @@ export const JournalView: React.FC<JournalViewProps> = ({
       postTrade,
       reflection,
       generalNotes,
+      personalContent,
+      personalContext,
+      personalMood,
+      personalTags,
+      personalImageUrl,
+      personalLinkedReportId,
     });
     return current !== originalSnapshotRef.current;
   };
@@ -869,8 +1108,14 @@ export const JournalView: React.FC<JournalViewProps> = ({
     }
     hasPendingDebounceRef.current = false;
     if (!editingEntryId) {
-      await clearJournalDraft(userId).catch(() => {});
-      setHasDraftNotice(false);
+      if (composerMode === 'personal') {
+        await clearMyJournalDraft(userId).catch(() => {});
+        setActivePersonalDraft(null);
+        setHasPersonalDraftNotice(false);
+      } else {
+        await clearJournalDraft(userId).catch(() => {});
+        setHasDraftNotice(false);
+      }
     }
     setShowDiscardConfirm(false);
     setIsEditorOpen(false);
@@ -887,7 +1132,9 @@ export const JournalView: React.FC<JournalViewProps> = ({
 
   const editorBackRef = useRef<() => void>(() => {});
   editorBackRef.current = () => {
-    if (showDiscardConfirm) {
+    if (activeViewerImage) {
+      setActiveViewerImage(null);
+    } else if (showDiscardConfirm) {
       setShowDiscardConfirm(false);
     } else {
       handleRequestCloseEditor();
@@ -911,6 +1158,73 @@ export const JournalView: React.FC<JournalViewProps> = ({
   }, [isEditorOpen]);
 
   const handleSaveEntry = async () => {
+    if (isSavingRef.current) return;
+    setFormError(null);
+
+    if (composerMode === 'personal') {
+      if (!personalContent.trim() && !title.trim()) {
+        setFormError('Please enter a note title or reflection content before saving.');
+        return;
+      }
+      if (draftDebounceRef.current) {
+        clearTimeout(draftDebounceRef.current);
+        draftDebounceRef.current = null;
+      }
+      isSavingRef.current = true;
+      setPersonalSavingStatus('saving');
+      try {
+        const now = Date.now();
+        const defaultTitle =
+          title.trim() || `${personalContext} Reflection — ${date}${time ? ` ${time}` : ''}`;
+        const selectedLinkedReport = reportsList.find((r) => r.id === personalLinkedReportId);
+        const payload: JournalEntry = {
+          id: editingEntryId || `jrn_my_${now}_${Math.random().toString(36).substring(2, 9)}`,
+          title: defaultTitle,
+          date,
+          time,
+          entryType: 'my-journal',
+          myJournalContext: personalContext,
+          generalNotes: personalContent.trim(),
+          tags: personalTags,
+          imageUrl: personalImageUrl || undefined,
+          linkedReportId: personalLinkedReportId || undefined,
+          linkedReportTitle: selectedLinkedReport
+            ? selectedLinkedReport.title || `${selectedLinkedReport.pair} Analysis`
+            : undefined,
+          prep: personalMood
+            ? {
+                sessionIntention: '',
+                readinessState: personalMood,
+                prioritizedRules: [],
+                dailyPlanNotes: '',
+              }
+            : undefined,
+          createdAt: editingEntryId
+            ? entries.find((e) => e.id === editingEntryId)?.createdAt || now
+            : now,
+          updatedAt: now,
+          userId: normalizeAccountScope(userId),
+        };
+        hasPendingDebounceRef.current = false;
+        await saveJournalEntry(payload);
+        if (!editingEntryId) {
+          await clearMyJournalDraft(userId);
+          setHasPersonalDraftNotice(false);
+          setActivePersonalDraft(null);
+        }
+        setIsEditorOpen(false);
+        resetForm();
+        await refreshEntries();
+      } catch (err) {
+        console.error('Error saving personal note:', err);
+        setPersonalSavingStatus('error');
+        setFormError('Failed to save personal note.');
+      } finally {
+        isSavingRef.current = false;
+      }
+      return;
+    }
+
     if (draftDebounceRef.current) {
       clearTimeout(draftDebounceRef.current);
       draftDebounceRef.current = null;
@@ -935,7 +1249,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
       time,
       session,
       pair,
-      entryType,
+      entryType: entryType === 'my-journal' ? 'general' : entryType,
       prep: cleanedPrep,
       preTrade: {
         ...preTrade,
@@ -977,18 +1291,32 @@ export const JournalView: React.FC<JournalViewProps> = ({
     await refreshEntries();
   };
 
-  const tradingJournalEntries = useMemo(() => {
-    return entries.filter((e) => {
-      const isTrading = e.entryType !== 'my-journal' && e.entryType !== ('my_journal' as any);
-      if (!isTrading) return false;
-      return isJournalEntryOwnedByScope(e, userId);
-    });
+  // Strict account ownership across both Trading Journal & Personal Notes
+  const scopedAllEntries = useMemo(() => {
+    return entries
+      .filter((e) => isJournalEntryOwnedByScope(e, userId))
+      .sort((a, b) => {
+        const dCmp = (b.date || '').localeCompare(a.date || '');
+        if (dCmp !== 0) return dCmp;
+        return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+      });
   }, [entries, userId]);
 
-  // Filtered entries
+  // Trading Journal only (Personal Notes MUST stay strictly excluded from discipline & session summary stats!)
+  const tradingJournalEntries = useMemo(() => {
+    return scopedAllEntries.filter((e) => !isPersonalNoteEntry(e));
+  }, [scopedAllEntries]);
+
+  // Unified chronological list combining Trading Journal entries + Personal Notes
   const filteredEntries = useMemo(() => {
-    return tradingJournalEntries.filter((e) => {
+    return scopedAllEntries.filter((e) => {
+      const isPersonal = isPersonalNoteEntry(e);
+      if (isPersonal && journalVisibilityConfig.myJournal === false) return false;
+      if (entryTypeFilter === 'trading' && isPersonal) return false;
+      if (entryTypeFilter === 'personal' && !isPersonal) return false;
+
       if (filterTradeId) {
+        if (isPersonal) return false;
         const entryTradeId = e.linkedTradeId || e.preTrade?.linkedTradeId || e.postTrade?.tradeId;
         if (entryTradeId !== filterTradeId) return false;
       }
@@ -1001,9 +1329,13 @@ export const JournalView: React.FC<JournalViewProps> = ({
         const matchesReason = (e.preTrade?.reasonForTrade || '').toLowerCase().includes(q);
         const matchesSetup = (e.preTrade?.setupTag || '').toLowerCase().includes(q);
         const matchesReview = (e.postTrade?.executionReview || '').toLowerCase().includes(q);
-        const matchesMindset = (e.inTrade?.mindsets || []).some((m) => m.toLowerCase().includes(q)) || (e.inTrade?.mindsetOther || '').toLowerCase().includes(q);
+        const matchesMindset =
+          (e.inTrade?.mindsets || []).some((m) => m.toLowerCase().includes(q)) ||
+          (e.inTrade?.mindsetOther || '').toLowerCase().includes(q);
         const matchesMistakes = (e.postTrade?.mistakeTags || []).some((m) => m.toLowerCase().includes(q));
         const matchesLessons = (e.postTrade?.lessonTags || []).some((l) => l.toLowerCase().includes(q));
+        const matchesPersonalTags = (e.tags || []).some((t) => t.toLowerCase().includes(q));
+        const matchesCtx = (e.myJournalContext || '').toLowerCase().includes(q);
         if (
           !matchesTitle &&
           !matchesNotes &&
@@ -1012,24 +1344,27 @@ export const JournalView: React.FC<JournalViewProps> = ({
           !matchesReview &&
           !matchesMindset &&
           !matchesMistakes &&
-          !matchesLessons
+          !matchesLessons &&
+          !matchesPersonalTags &&
+          !matchesCtx
         ) {
           return false;
         }
       }
 
-      // Pair
-      if (selectedPair !== 'all' && e.pair !== selectedPair) {
-        return false;
+      // Pair filter (only restricts structured Trading entries; hides Personal notes only if user actively narrowed to a pair)
+      if (selectedPair !== 'all') {
+        if (isPersonal || e.pair !== selectedPair) return false;
       }
 
-      // Session
-      if (selectedSession !== 'all' && e.session !== selectedSession) {
-        return false;
+      // Session filter
+      if (selectedSession !== 'all') {
+        if (isPersonal || e.session !== selectedSession) return false;
       }
 
-      // Rule Status
+      // Rule Status filter
       if (selectedRuleStatus !== 'all') {
+        if (isPersonal) return false;
         const status = e.postTrade?.rulesFollowedStatus || 'Unreviewed';
         if (status !== selectedRuleStatus) return false;
       }
@@ -1050,7 +1385,17 @@ export const JournalView: React.FC<JournalViewProps> = ({
 
       return true;
     });
-  }, [tradingJournalEntries, filterTradeId, searchQuery, selectedPair, selectedSession, selectedRuleStatus, selectedDateFilter]);
+  }, [
+    scopedAllEntries,
+    journalVisibilityConfig.myJournal,
+    entryTypeFilter,
+    filterTradeId,
+    searchQuery,
+    selectedPair,
+    selectedSession,
+    selectedRuleStatus,
+    selectedDateFilter,
+  ]);
 
   const summaryStats = useMemo(() => {
     let followed = 0;
@@ -1068,51 +1413,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
 
   return (
     <div className="w-full max-w-6xl mx-auto px-3 sm:px-6 py-4 space-y-5">
-      {/* Main Journal Navigation Tabs: Trading Journal | My Journal | Strategies */}
-      <div className="flex items-center gap-2 border-b border-app pb-2 flex-wrap">
-        <button
-          type="button"
-          onClick={() => setMainJournalTab('trading-journal')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 ${
-            mainJournalTab === 'trading-journal'
-              ? 'bg-emerald-theme text-white shadow-2xs'
-              : 'text-app-secondary hover:text-app-main hover:bg-app-field'
-          }`}
-        >
-          <BookOpen className="w-3.5 h-3.5" />
-          <span>Trading Journal</span>
-        </button>
-        {journalVisibilityConfig.myJournal !== false && (
-          <button
-            type="button"
-            onClick={() => setMainJournalTab('my-journal')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 ${
-              mainJournalTab === 'my-journal'
-                ? 'bg-emerald-theme text-white shadow-2xs'
-                : 'text-app-secondary hover:text-app-main hover:bg-app-field'
-            }`}
-          >
-            <PenTool className="w-3.5 h-3.5" />
-            <span>My Journal</span>
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={() => setMainJournalTab('strategies')}
-          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 ${
-            mainJournalTab === 'strategies'
-              ? 'bg-emerald-theme text-white shadow-2xs'
-              : 'text-app-secondary hover:text-app-main hover:bg-app-field'
-          }`}
-        >
-          <BookMarked className="w-3.5 h-3.5" />
-          <span>Strategies</span>
-        </button>
-      </div>
-
-      {mainJournalTab === 'strategies' ? (
-        <StrategiesSection userId={userId} />
-      ) : isAllHidden ? (
+      {isAllHidden ? (
         <div className="py-8">
           <div className="p-8 text-center border border-dashed border-app rounded-xl bg-app-main space-y-3 max-w-lg mx-auto">
             <EyeOff className="w-10 h-10 text-app-secondary mx-auto opacity-60" />
@@ -1132,37 +1433,53 @@ export const JournalView: React.FC<JournalViewProps> = ({
             </div>
           </div>
         </div>
-      ) : mainJournalTab === 'my-journal' && journalVisibilityConfig.myJournal !== false ? (
-        <MyJournalSection
-          entries={entries}
-          reportsList={reportsList}
-          onOpenReport={onOpenReport}
-          userId={userId}
-          visibilityConfig={journalVisibilityConfig}
-          onRefresh={refreshEntries}
-          onOpenSettings={onOpenSettings}
-        />
       ) : (
         <>
-          {/* Top Banner / Actions */}
+          {/* Compact Top Header & Actions */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-app">
-            <div>
-              <h1 className="text-xl sm:text-2xl font-extrabold text-app-main tracking-tight flex items-center gap-2">
-                <BookOpen className="w-6 h-6 text-emerald-theme" />
-                <span>Trading Journal</span>
-              </h1>
-              <p className="text-xs text-app-secondary mt-0.5">
-                Record pre-session preparation, in-trade decisions, execution discipline, and daily reflections.
-              </p>
-              <div className="flex items-center gap-1.5 mt-2 text-[11px] text-app-secondary bg-app-field/60 border border-app px-2.5 py-1 rounded-md max-w-xl">
-                <Info className="w-3.5 h-3.5 text-emerald-theme shrink-0" />
-                <span>
-                  <strong>Local-Only Storage:</strong> Trading Journal entries are stored locally on this device and are not synchronized to cloud accounts. Use Settings &rarr; Backup to download a full backup copy.
-                </span>
+            <div className="relative">
+              <div className="flex items-center gap-2">
+                <h1 className="text-xl sm:text-2xl font-extrabold text-app-main tracking-tight flex items-center gap-2">
+                  <BookOpen className="w-6 h-6 text-emerald-theme" />
+                  <span>Journal</span>
+                </h1>
+                <button
+                  type="button"
+                  data-testid="journal-info-btn"
+                  onClick={() => setShowStorageInfoPopover((v) => !v)}
+                  aria-label="Storage information"
+                  aria-expanded={showStorageInfoPopover}
+                  className="p-1.5 rounded-full text-app-secondary hover:text-app-main hover:bg-app-field transition-colors cursor-pointer"
+                >
+                  <Info className="w-4 h-4" />
+                </button>
               </div>
+              <p className="text-xs text-app-secondary mt-0.5">
+                Unified chronological timeline of trading session logs and personal notes.
+              </p>
+
+              {showStorageInfoPopover && (
+                <div
+                  data-testid="journal-info-popover"
+                  role="status"
+                  className="mt-2 p-3 rounded-lg border border-app bg-app-main shadow-md text-[11px] text-app-secondary max-w-md flex items-start justify-between gap-2 z-20"
+                >
+                  <div>
+                    <strong className="text-app-main">Local-Only Storage:</strong> Journal entries and personal notes are stored locally on this device and are not synced to cloud accounts. Use <strong>Settings &rarr; Backup</strong> to export a full backup.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowStorageInfoPopover(false)}
+                    aria-label="Dismiss storage notice"
+                    className="p-0.5 text-app-secondary hover:text-app-main cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               {hasDraftNotice && (
                 <button
                   type="button"
@@ -1174,10 +1491,22 @@ export const JournalView: React.FC<JournalViewProps> = ({
                 </button>
               )}
 
+              {hasPersonalDraftNotice && journalVisibilityConfig.myJournal !== false && (
+                <button
+                  type="button"
+                  onClick={handleApplyPersonalDraft}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 transition-colors cursor-pointer"
+                >
+                  <PenTool className="w-3.5 h-3.5" />
+                  <span>Resume Note Draft</span>
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={openNewEntry}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold text-white bg-emerald-theme hover:bg-emerald-theme-hover shadow-2xs transition-colors cursor-pointer"
+                data-testid="new-journal-entry-btn"
+                onClick={() => openNewEntry('structured')}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold text-white bg-emerald-theme hover:bg-emerald-theme-hover shadow-2xs transition-colors cursor-pointer min-h-[40px]"
               >
                 <Plus className="w-4 h-4" />
                 <span>New Journal Entry</span>
@@ -1185,7 +1514,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
             </div>
           </div>
 
-          {/* Summary Cards */}
+          {/* Summary Cards (Trading Journal metrics only — Personal Notes excluded) */}
           {journalVisibilityConfig.summaryCards !== false && (
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="p-3.5 rounded-xl border border-app bg-app-main shadow-2xs space-y-1">
@@ -1193,7 +1522,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
                   <span>Discipline Rate</span>
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-theme" />
                 </div>
-                <div className="text-xl font-extrabold text-app-main">
+                <div className="text-xl font-extrabold text-app-main tabular-nums">
                   {summaryStats.rate !== null ? `${summaryStats.rate}%` : '—'}
                 </div>
                 <div className="text-[10px] text-app-secondary">
@@ -1206,7 +1535,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
                   <span>Trading Session Entries</span>
                   <BookOpen className="w-3.5 h-3.5 text-blue-500" />
                 </div>
-                <div className="text-xl font-extrabold text-app-main">
+                <div className="text-xl font-extrabold text-app-main tabular-nums">
                   {summaryStats.total}
                 </div>
                 <div className="text-[10px] text-app-secondary">
@@ -1219,7 +1548,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
                   <span>Reviews Completed</span>
                   <Sparkles className="w-3.5 h-3.5 text-purple-500" />
                 </div>
-                <div className="text-xl font-extrabold text-app-main">
+                <div className="text-xl font-extrabold text-app-main tabular-nums">
                   {summaryStats.followed + summaryStats.broken}
                 </div>
                 <div className="text-[10px] text-app-secondary">
@@ -1230,7 +1559,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
           )}
 
       {/* Filter and Search Bar */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 p-3 rounded-lg bg-app-field border border-app text-xs">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 p-3 rounded-lg bg-app-field border border-app text-xs">
         {/* Search */}
         <div className="relative col-span-1 sm:col-span-2 lg:col-span-2">
           <Search className="w-4 h-4 absolute left-2.5 top-2.5 text-app-secondary" />
@@ -1239,11 +1568,25 @@ export const JournalView: React.FC<JournalViewProps> = ({
             spellCheck
             autoCorrect="on"
             autoCapitalize="sentences"
-            placeholder="Search tags, mistakes, reflections, notes..."
+            placeholder="Search journal entries, personal notes, tags..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full pl-8 pr-3 py-2 rounded-md bg-app-main border border-app text-xs text-app-main focus:outline-none focus:ring-1 focus:ring-emerald-500"
           />
+        </div>
+
+        {/* Optional Entry Type Filter */}
+        <div>
+          <select
+            value={entryTypeFilter}
+            onChange={(e) => setEntryTypeFilter(e.target.value as 'all' | 'trading' | 'personal')}
+            aria-label="Filter journal by entry type"
+            className="w-full px-2.5 py-2 rounded-md bg-app-main border border-app text-xs text-app-main cursor-pointer"
+          >
+            <option value="all">All Types</option>
+            <option value="trading">Trading Journal</option>
+            <option value="personal">Personal Notes</option>
+          </select>
         </div>
 
         {/* Date Filter */}
@@ -1324,7 +1667,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
           </p>
           <button
             type="button"
-            onClick={openNewEntry}
+            onClick={() => openNewEntry('structured')}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md text-xs font-semibold bg-emerald-theme text-white hover:bg-emerald-theme-hover cursor-pointer shadow-2xs"
           >
             <Plus className="w-4 h-4" />
@@ -1334,40 +1677,59 @@ export const JournalView: React.FC<JournalViewProps> = ({
       ) : (
         <div className="space-y-4">
           {filteredEntries.map((entry) => {
+            const isPersonal = isPersonalNoteEntry(entry);
             const hasLinkedReport = Boolean(entry.linkedReportId);
             const matchingReport = entry.linkedReportId
               ? reportsList.find((r) => r.id === entry.linkedReportId)
               : null;
             const isNoTradesDay = Boolean(entry.reflection?.noTradesDay);
+            const ctxMeta = isPersonal
+              ? MY_JOURNAL_CONTEXTS.find((c) => c.value === entry.myJournalContext) || MY_JOURNAL_CONTEXTS[3]
+              : null;
 
             return (
               <div
                 key={entry.id}
+                data-testid={`journal-entry-card-${entry.id}`}
                 className="rounded-xl border border-app bg-app-main shadow-2xs p-4 sm:p-5 space-y-3 hover:border-emerald-500/40 transition-colors"
               >
                 {/* Header row */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-app/50 pb-3">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                          isPersonal
+                            ? 'bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                            : 'bg-app-field text-app-secondary border-app'
+                        }`}
+                      >
+                        {isPersonal ? 'Personal Note' : 'Trading Journal'}
+                      </span>
+                      {isPersonal && ctxMeta && (
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${ctxMeta.color}`}>
+                          {ctxMeta.label}
+                        </span>
+                      )}
                       <span className="font-bold text-base text-app-main">{entry.title}</span>
-                      {isNoTradesDay && (
+                      {!isPersonal && isNoTradesDay && (
                         <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                           No Trades Taken
                         </span>
                       )}
-                      {entry.postTrade?.rulesFollowedStatus === 'Followed' && (
+                      {!isPersonal && entry.postTrade?.rulesFollowedStatus === 'Followed' && (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700">
                           <CheckCircle2 className="w-3 h-3" />
                           <span>Rules Followed</span>
                         </span>
                       )}
-                      {entry.postTrade?.rulesFollowedStatus === 'Broken' && (
+                      {!isPersonal && entry.postTrade?.rulesFollowedStatus === 'Broken' && (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-700">
                           <XCircle className="w-3 h-3" />
                           <span>Rules Broken</span>
                         </span>
                       )}
-                      {entry.postTrade?.rulesFollowedStatus === 'Unreviewed' && (
+                      {!isPersonal && entry.postTrade?.rulesFollowedStatus === 'Unreviewed' && (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
                           <HelpCircle className="w-3 h-3" />
                           <span>Unreviewed</span>
@@ -1376,10 +1738,10 @@ export const JournalView: React.FC<JournalViewProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 text-xs text-app-secondary flex-wrap">
-                      <span className="font-medium text-app-main">{entry.date}</span>
-                      {entry.time && <span>· {entry.time}</span>}
-                      {entry.session && <span>· {entry.session} Session</span>}
-                      {entry.pair && <span>· {entry.pair}</span>}
+                      <span className="font-medium text-app-main tabular-nums">{entry.date}</span>
+                      {entry.time && <span className="tabular-nums">· {entry.time}</span>}
+                      {!isPersonal && entry.session && <span>· {entry.session} Session</span>}
+                      {!isPersonal && entry.pair && <span>· {entry.pair}</span>}
                       {(() => {
                         const moods = normalizeReadinessStates(entry.prep);
                         return moods.length > 0 ? (
@@ -1442,8 +1804,48 @@ export const JournalView: React.FC<JournalViewProps> = ({
                   </div>
                 </div>
 
-                {/* Body Content */}
+                {/* Personal Note Body */}
+                {isPersonal ? (
+                  <div className="space-y-2.5 text-xs">
+                    {entry.generalNotes && (
+                      <p className="text-app-main whitespace-pre-wrap leading-relaxed">
+                        {entry.generalNotes}
+                      </p>
+                    )}
+                    {entry.tags && entry.tags.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {entry.tags.map((t) => (
+                          <span
+                            key={t}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-app-field border border-app text-[10px] font-medium text-app-secondary"
+                          >
+                            <Tag className="w-2.5 h-2.5" />
+                            <span>{t}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {entry.imageUrl && (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveViewerImage({
+                              url: entry.imageUrl!,
+                              title: entry.title || 'Journal Attachment',
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-theme hover:underline cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>View attached screenshot</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
+                  {/* Body Content */}
                   {/* Preparation & Pre-trade */}
                   {(entry.prep?.sessionIntention || entry.preTrade?.reasonForTrade || entry.preTrade?.setupTag) && (
                     <div className="p-3 rounded-lg bg-app-field/50 border border-app/60 space-y-1.5">
@@ -1599,6 +2001,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
                     </div>
                   )}
                 </div>
+                )}
 
                 {/* Footer Link: Non-destructive link to Analysis Report */}
                 {hasLinkedReport && (
@@ -1646,10 +2049,36 @@ export const JournalView: React.FC<JournalViewProps> = ({
             {/* Modal Header */}
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-app bg-app-secondary/60">
               <div className="flex items-center gap-2">
-                <BookOpen className="w-5 h-5 text-emerald-theme" />
+                {composerMode === 'personal' ? (
+                  <PenTool className="w-5 h-5 text-emerald-theme" />
+                ) : (
+                  <BookOpen className="w-5 h-5 text-emerald-theme" />
+                )}
                 <span className="font-bold text-sm text-app-main">
-                  {editingEntryId ? 'Edit Journal Entry' : 'New Journal Entry'}
+                  {editingEntryId
+                    ? composerMode === 'personal'
+                      ? 'Edit Personal Note'
+                      : 'Edit Journal Entry'
+                    : composerMode === 'personal'
+                    ? 'New Personal Note'
+                    : 'New Journal Entry'}
                 </span>
+                {composerMode === 'personal' && !editingEntryId && (
+                  <span className="text-[11px] font-medium text-app-secondary flex items-center gap-1 ml-2">
+                    {personalSavingStatus === 'saving' && (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin text-amber-500" />
+                        <span>Saving draft...</span>
+                      </>
+                    )}
+                    {personalSavingStatus === 'saved' && (
+                      <>
+                        <CheckCircle2 className="w-3 h-3 text-emerald-500" />
+                        <span>Draft saved</span>
+                      </>
+                    )}
+                  </span>
+                )}
               </div>
               <button
                 type="button"
@@ -1661,8 +2090,281 @@ export const JournalView: React.FC<JournalViewProps> = ({
               </button>
             </div>
 
-            {/* Modal Body — Smooth vertical scroll with 5 stacked collapsible phases */}
+            {/* Prominent Quick Personal Note Bar directly below modal header */}
+            {!editingEntryId && journalVisibilityConfig.myJournal !== false && (
+              <div
+                data-testid="journal-mode-toggle"
+                className="px-5 py-2.5 border-b border-app bg-app-field/40 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span className="text-[11px] font-semibold text-app-secondary">
+                  Choose entry workflow:
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="structured-journal-mode-btn"
+                    onClick={() => {
+                      setComposerMode('structured');
+                      setFormError(null);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                      composerMode === 'structured'
+                        ? 'bg-emerald-theme text-white border-emerald-600 shadow-2xs'
+                        : 'bg-app-main text-app-secondary border-app hover:text-app-main'
+                    }`}
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>Structured Journal</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="quick-personal-note-btn"
+                    onClick={() => {
+                      setComposerMode('personal');
+                      setFormError(null);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                      composerMode === 'personal'
+                        ? 'bg-emerald-theme text-white border-emerald-600 shadow-2xs'
+                        : 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100'
+                    }`}
+                  >
+                    <PenTool className="w-3.5 h-3.5" />
+                    <span>Quick Personal Note</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Modal Body */}
             <div ref={phaseContainerRef} className="p-4 sm:p-6 overflow-y-auto space-y-4 text-xs flex-1">
+              {formError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
+
+              {composerMode === 'personal' ? (
+                <div data-testid="personal-note-composer" className="space-y-3.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2 space-y-1">
+                      <label className="text-[11px] font-bold text-app-secondary uppercase block">
+                        Title (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        spellCheck
+                        autoCorrect="on"
+                        autoCapitalize="sentences"
+                        placeholder="e.g. Pre-market psychological check-in"
+                        value={title}
+                        onChange={(e) => setTitle(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg bg-app-field border border-app text-xs text-app-main focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold text-app-secondary uppercase block">
+                        Context
+                      </label>
+                      <select
+                        value={personalContext}
+                        onChange={(e) => setPersonalContext(e.target.value as MyJournalContext)}
+                        aria-label="Personal note context"
+                        className="w-full px-3 py-2 rounded-lg bg-app-field border border-app text-xs text-app-main cursor-pointer"
+                      >
+                        {MY_JOURNAL_CONTEXTS.map((c) => (
+                          <option key={c.value} value={c.value}>
+                            {c.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold text-app-secondary uppercase block">
+                        Date
+                      </label>
+                      <input
+                        type="date"
+                        value={date}
+                        onChange={(e) => setDate(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg bg-app-field border border-app text-xs text-app-main"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold text-app-secondary uppercase block">
+                        Time
+                      </label>
+                      <input
+                        type="time"
+                        value={time}
+                        onChange={(e) => setTime(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg bg-app-field border border-app text-xs text-app-main"
+                      />
+                    </div>
+                    {journalVisibilityConfig.moodReadiness !== false && (
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-app-secondary uppercase block">
+                          Mood / Readiness
+                        </label>
+                        <select
+                          value={personalMood}
+                          onChange={(e) => setPersonalMood(e.target.value as EmotionalReadiness | '')}
+                          className="w-full px-3 py-2 rounded-lg bg-app-field border border-app text-xs text-app-main cursor-pointer"
+                        >
+                          <option value="">None selected</option>
+                          {EMOTIONAL_STATES.map((state) => (
+                            <option key={state} value={state}>
+                              {state}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-app-secondary uppercase block">
+                      Personal Thoughts &amp; Observations
+                    </label>
+                    <textarea
+                      rows={6}
+                      spellCheck
+                      autoCorrect="on"
+                      autoCapitalize="sentences"
+                      value={personalContent}
+                      onChange={(e) => setPersonalContent(e.target.value)}
+                      placeholder="Write freely: mindset check, psychology observations, rules to remember, or daily reflections (no pair/trade required)..."
+                      className="w-full px-3.5 py-2.5 rounded-lg bg-app-field border border-app text-xs text-app-main leading-relaxed focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    />
+                  </div>
+
+                  {journalVisibilityConfig.tagsAndLessons !== false && (
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-bold text-app-secondary uppercase block">
+                        Tags
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {PERSONAL_NOTE_TAGS.map((tag) => {
+                          const active = personalTags.includes(tag);
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() =>
+                                setPersonalTags((prev) =>
+                                  prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
+                                )
+                              }
+                              className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-400'
+                                  : 'bg-app-field text-app-secondary border-app hover:text-app-main'
+                              }`}
+                            >
+                              {active ? '✓ ' : '+ '}
+                              {tag}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={personalCustomTagInput}
+                          onChange={(e) => setPersonalCustomTagInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && personalCustomTagInput.trim()) {
+                              e.preventDefault();
+                              const trimmed = personalCustomTagInput.trim();
+                              if (!personalTags.includes(trimmed)) {
+                                setPersonalTags((prev) => [...prev, trimmed]);
+                              }
+                              setPersonalCustomTagInput('');
+                            }
+                          }}
+                          placeholder="Add custom tag..."
+                          className="flex-1 px-2.5 py-1.5 rounded border border-app bg-app-main text-xs text-app-main"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const trimmed = personalCustomTagInput.trim();
+                            if (trimmed && !personalTags.includes(trimmed)) {
+                              setPersonalTags((prev) => [...prev, trimmed]);
+                              setPersonalCustomTagInput('');
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded bg-app-field border border-app text-xs font-semibold text-app-main cursor-pointer"
+                        >
+                          Add Tag
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {journalVisibilityConfig.linkedAnalysisTrade !== false && (
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-app-secondary uppercase block">
+                          Link to Saved Analysis (Optional)
+                        </label>
+                        <select
+                          value={personalLinkedReportId}
+                          onChange={(e) => setPersonalLinkedReportId(e.target.value)}
+                          className="w-full px-3 py-2 rounded-lg bg-app-field border border-app text-xs text-app-main cursor-pointer"
+                        >
+                          <option value="">None (Standalone Note)</option>
+                          {reportsList.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.title || `${r.pair} Analysis (${r.date})`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {journalVisibilityConfig.attachments !== false && (
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-app-secondary uppercase block">
+                          Attach Screenshot (Optional)
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-app bg-app-field text-xs font-semibold text-app-main hover:bg-app-main cursor-pointer">
+                            <ImageIcon className="w-3.5 h-3.5 text-emerald-theme" />
+                            <span>{personalImageUrl ? 'Replace Image' : 'Upload Image'}</span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (!file) return;
+                                const reader = new FileReader();
+                                reader.onload = () => setPersonalImageUrl(reader.result as string);
+                                reader.readAsDataURL(file);
+                              }}
+                            />
+                          </label>
+                          {personalImageUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setPersonalImageUrl(null)}
+                              className="px-2.5 py-2 rounded-lg border border-rose-300 text-rose-600 text-xs font-semibold cursor-pointer"
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
               {/* Metadata Row */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div>
@@ -2673,6 +3375,8 @@ export const JournalView: React.FC<JournalViewProps> = ({
                   </div>
                 );
               })()}
+                </>
+              )}
             </div>
 
             {/* Discard confirmation */}
@@ -2712,15 +3416,31 @@ export const JournalView: React.FC<JournalViewProps> = ({
 
               <button
                 type="button"
+                data-testid="save-journal-entry-btn"
                 onClick={handleSaveEntry}
                 className="inline-flex items-center gap-2 px-5 py-2 rounded-lg text-xs font-bold text-white bg-emerald-theme hover:bg-emerald-theme-hover shadow-2xs transition-colors cursor-pointer"
               >
                 <Save className="w-4 h-4" />
-                <span>{editingEntryId ? 'Save Changes' : 'Save Journal Entry'}</span>
+                <span>
+                  {editingEntryId
+                    ? 'Save Changes'
+                    : composerMode === 'personal'
+                    ? 'Save Personal Note'
+                    : 'Save Journal Entry'}
+                </span>
               </button>
             </div>
           </div>
         </div>
+      )}
+
+      {activeViewerImage && (
+        <ImageViewerModal
+          isOpen={true}
+          imageUrl={activeViewerImage.url}
+          title={activeViewerImage.title}
+          onClose={() => setActiveViewerImage(null)}
+        />
       )}
         </>
       )}

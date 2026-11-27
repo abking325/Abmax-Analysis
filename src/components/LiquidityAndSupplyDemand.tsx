@@ -11,6 +11,8 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ALL_TIMEFRAME_ORDER,
+  getTimeframeDisplayLabel,
   MAJOR_LIQUIDITY_ITEMS,
   MajorLiquidityItem,
   SupplyDemandLevel,
@@ -138,6 +140,7 @@ export const MajorLiquiditySection: React.FC<MajorLiquidityProps> = ({
 
 interface SupplyDemandProps {
   levels: SupplyDemandLevel[];
+  enabledTimeframes?: TimeframeId[];
   onAddLevel: (level: SupplyDemandLevel) => void;
   onUpdateLevel: (level: SupplyDemandLevel) => void;
   onRemoveLevel: (id: string) => void;
@@ -166,6 +169,7 @@ interface SupplyDemandProps {
 
 export const SupplyDemandSection: React.FC<SupplyDemandProps> = ({
   levels,
+  enabledTimeframes,
   onAddLevel,
   onUpdateLevel,
   onRemoveLevel,
@@ -173,6 +177,14 @@ export const SupplyDemandSection: React.FC<SupplyDemandProps> = ({
   initialDraft,
   onDraftChange,
 }) => {
+  const selectableTimeframes = React.useMemo(() => {
+    const base = enabledTimeframes && enabledTimeframes.length > 0 ? enabledTimeframes : TIMEFRAME_ORDER;
+    const set = new Set<TimeframeId>(base);
+    for (const lvl of levels) {
+      if (lvl.timeframe) set.add(lvl.timeframe);
+    }
+    return ALL_TIMEFRAME_ORDER.filter((tf) => set.has(tf));
+  }, [enabledTimeframes, levels]);
   const [isAdding, setIsAdding] = useState(initialDraft?.isAdding || false);
   const [editingId, setEditingId] = useState<string | null>(initialDraft?.editingId || null);
 
@@ -282,9 +294,9 @@ export const SupplyDemandSection: React.FC<SupplyDemandProps> = ({
                         onChange={(e) => setEditTimeframe(e.target.value as TimeframeId)}
                         className="px-2.5 py-1 text-xs bg-app-field border border-app rounded text-app-main"
                       >
-                        {TIMEFRAME_ORDER.map((tf) => (
+                        {selectableTimeframes.map((tf) => (
                           <option key={tf} value={tf}>
-                            {tf}
+                            {getTimeframeDisplayLabel(tf)}
                           </option>
                         ))}
                       </select>
@@ -334,7 +346,7 @@ export const SupplyDemandSection: React.FC<SupplyDemandProps> = ({
                 >
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                     <span className="font-bold text-app-main px-1.5 py-0.5 rounded bg-app-main border border-app text-[11px]">
-                      {level.timeframe}
+                      {getTimeframeDisplayLabel(level.timeframe)}
                     </span>
                     {level.supply && (
                       <span className="text-app-main font-mono tabular-nums">
@@ -431,9 +443,9 @@ export const SupplyDemandSection: React.FC<SupplyDemandProps> = ({
                   onChange={(e) => setNewTimeframe(e.target.value as TimeframeId)}
                   className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main"
                 >
-                  {TIMEFRAME_ORDER.map((tf) => (
+                  {selectableTimeframes.map((tf) => (
                     <option key={tf} value={tf}>
-                      {tf}
+                      {getTimeframeDisplayLabel(tf)}
                     </option>
                   ))}
                 </select>

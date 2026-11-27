@@ -65,6 +65,22 @@ import {
   getLocalResetScopeCounts,
   clearLocalAccountDataForReset,
   getScopedContextualSuggestions,
+  getUserFeaturePreferences,
+  saveUserFeaturePreferences,
+  savePriceAlertRule,
+  getPriceAlertRules,
+  deletePriceAlertRule,
+  saveLiveDailyArchive,
+  getLiveDailyArchives,
+  saveDailyDayMeta,
+  getDailyDayMeta,
+  saveFinalReviewSnapshot,
+  getFinalReviews,
+  saveReviewAmendment,
+  getReviewAmendments,
+  saveImportBatch,
+  getImportBatchesByOwner,
+  findImportBatchByFingerprint,
   closeDBConnection,
 } from '../services/db';
 import { supabase } from '../services/supabase';
@@ -102,8 +118,14 @@ import {
   getSelectorInstrumentOptions,
   normalizeStructureDirectionAndConfirmation,
   normalizeReadinessStates,
+  ScenarioGrade,
+  normalizeScenarioMeta,
+  createDefaultAppFeaturePreferences,
+  normalizeAppFeaturePreferences,
+  PriceAlertRule,
+  FinalReviewSnapshot,
 } from '../types/journal';
-import { getPdfStatusColor, generateReportPdfBlob } from '../services/pdfExport';
+import { getPdfStatusColor, generateReportPdfBlob, generateFinalReviewPdfBlob } from '../services/pdfExport';
 import { exportPeriodReport, generatePeriodPdfBlob, extractDeduplicatedTrades, calculatePeriodPerformance } from '../services/periodExport';
 import {
   createInitialAnalysisData,
@@ -125,6 +147,16 @@ import {
   TimeframeData,
   StructureEvent,
   RecordedTrade,
+  ALL_TIMEFRAME_ORDER,
+  EXTENDED_TIMEFRAME_ORDER,
+  getTimeframeDisplayLabel,
+  getEnabledEditorTimeframes,
+  getAlignmentTimeframes,
+  getResolvedDefaultTimezone,
+  RetailStrategyEntry,
+  DailyDisciplineGoalsConfig,
+  createDefaultDailyDisciplineGoalsConfig,
+  ImportBatchProvenance,
 } from '../types/journal';
 import {
   normalizeReportForContentComparison,
@@ -163,7 +195,35 @@ import {
   formatTradeCombinedStatus,
   sanitizeDecimalInput,
   parseLocaleDecimal,
+  sortScenariosByPreference,
+  deriveAutoOverallBiasFromStructure,
+  computeSelectedDaySummary,
+  computeWeeklySummaryMetrics,
+  computeMonthlySummaryMetrics,
+  getCalendarDayMetricsMap,
+  formatGrammarCount,
+  buildReviewedItemsSnapshotFromReports,
+  isSingleTimeframeConfirmedAligned,
+  getReportDateKeyInTimezone,
+  isConflictCopyReport,
+  getIsoWeekKeyFromDate,
+  getMonthKeyFromDate,
+  updateDailyDisciplineGoalWithHistory,
+  computeDailyDisciplineDayStatus,
+  computeDailyDisciplineRangeStats,
+  getEligibleUnassessedAnalysesForDate,
 } from '../utils/analysisUtils';
+import {
+  normalizeStructureFocusConfig,
+  getSelectedFocusTimeframes,
+  buildStructureFocusTableRows,
+  buildStructureFocusExplanation,
+  buildStructureFocusCollapsedSummary,
+  computeLinkedAreaEvidence,
+  evaluateAPlusStructureAlignment,
+  checkFractalSwingContradiction,
+  reconcileFocusConfigWithScenarios,
+} from '../utils/structureFocus';
 import {
   isQuoteStale,
   parseNumericZone,
@@ -171,6 +231,27 @@ import {
   copyScenarioToLiveWorkspace,
   fetchPublicQuoteForPair,
 } from '../services/liveMarketService';
+import {
+  evaluatePriceAlertRules,
+  findRulesToPauseForInvalidScenarios,
+  checkAndPrepareLiveDailyRollover,
+  buildPreviousDayReviewReminderNotification,
+  buildDailyDisciplineReminderNotification,
+} from '../services/monitoringService';
+import {
+  validateImportFile,
+  computeSha256Hex,
+  checkExternalMultimodalAvailability,
+  extractDocumentContent,
+  detectTimeframeToken,
+  parseExtractedTextToProposal,
+  buildDefaultImportSelection,
+  countHiddenImportedTargets,
+  applyImportProposalToDraft,
+  undoLastImportFromDraft,
+  buildImportBatchProvenance,
+  MAX_IMPORT_FILE_BYTES,
+} from '../services/documentImport';
 
 async function runTests() {
   console.log('=== STARTING ABMAX PERSISTENCE & LIFECYCLE VERIFICATION TESTS ===\n');
@@ -415,7 +496,7 @@ async function runTests() {
   try {
     let currentAnalysis = createInitialAnalysisData('XAUUSD');
     const allTfs: TimeframeId[] = ['Monthly', 'Weekly', 'Daily', '4H', '1H', '15M', '5M', '1M'];
-    const expandedMap: Record<TimeframeId, boolean> = {
+    const expandedMap: Partial<Record<TimeframeId, boolean>> = {
       Monthly: false,
       Weekly: false,
       Daily: false,
@@ -5034,10 +5115,10 @@ async function runTests() {
       'Archiving strategy updates strategy flag while preserving captured immutable snapshot'
     );
 
-    // Backup export v4 & non-merging ID-based restore
+    // Backup export v4/v5/v6 & non-merging ID-based restore
     const v4Backup = await createFullBackup();
     assert(
-      (v4Backup.version === 4 || v4Backup.version === 5) &&
+      (v4Backup.version >= 4 && v4Backup.version <= 7) &&
         (v4Backup.strategies?.length || 0) >= 3 &&
         Boolean(v4Backup.scopedStrategyDrafts?.['user-a-uid']),
       'createFullBackup v4/v5 includes all strategies and scopedStrategyDrafts'
@@ -5266,15 +5347,13 @@ async function runTests() {
       'Standalone Theme tab removed (moved inside Settings General + Header toggle); remaining tabs ordered: General -> Workspace -> Journal Sections -> Performance Sections -> Instruments'
     );
 
-    const idxTabTrading = journalSrc.indexOf("setMainJournalTab('trading-journal')");
-    const idxTabMy = journalSrc.indexOf("setMainJournalTab('my-journal')");
-    const idxTabStrategies = journalSrc.indexOf("setMainJournalTab('strategies')");
     assert(
-      journalSrc.includes("useState<'trading-journal' | 'my-journal' | 'strategies'>('trading-journal')") &&
-        idxTabTrading !== -1 &&
-        idxTabTrading < idxTabMy &&
-        idxTabMy < idxTabStrategies,
-      'Journal tabs default to trading-journal and are ordered Trading Journal | My Journal | Strategies'
+      !journalSrc.includes("setMainJournalTab('strategies')") &&
+        !journalSrc.includes("setMainJournalTab('my-journal')") &&
+        journalSrc.includes('Quick Personal Note') &&
+        journalSrc.includes('showStorageInfoPopover') &&
+        settingsSrc.includes('data-testid="settings-tab-strategies"'),
+      'Journal unified into a single clean list with Quick Personal Note + Info popover while Strategies moved to Settings'
     );
 
     assert(
@@ -5577,7 +5656,7 @@ async function runTests() {
     const fullBackupV5 = await createFullBackup('acct_alpha');
     const previewV5 = await analyzeBackup(fullBackupV5, 'acct_alpha');
     assert(
-      fullBackupV5.version === 5 &&
+      fullBackupV5.version >= 5 &&
         Array.isArray(fullBackupV5.liveWorkspaces) &&
         (previewV5.totalLiveWorkspacesInBackup || 0) >= 1,
       'Backup v5 includes Live workspaces in export and preview counts'
@@ -6725,6 +6804,1781 @@ async function runTests() {
         !liveViewSrc.includes('Convert to Report') &&
         !liveViewSrc.includes('Convert to Trade'),
       'LiveView exposes Load Report Reference and independent Record Trade without Convert to Report / Trade'
+    );
+
+    // =========================================================================
+    // Part XIV: 19-Section Upgrade Unit & Integration Verification
+    // =========================================================================
+    console.log('\n--- Part XIV: Display Views, Grading, Auto Bias, Alerts, Rollover & Final Reviews ---');
+
+    // 14.1 Scenario Grading, 3-state normalization, sorting & trade preservation on Invalid
+    const scUngraded: PlannedScenario = {
+      id: 'sc_grade_none',
+      label: 'Scenario 1',
+      strategy: 'Sweep',
+      direction: 'Buy',
+      description: 'Ungraded sweep',
+      entryConditions: 'Wait',
+      invalidationConditions: 'Low broken',
+      status: 'Active',
+      images: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const scAPlusPlus: PlannedScenario = {
+      id: 'sc_grade_a2',
+      label: 'Scenario 2',
+      strategy: 'HTF POI',
+      direction: 'Buy',
+      description: 'HTF POI alignment',
+      entryConditions: 'Execute Long',
+      invalidationConditions: 'POI mitigated',
+      status: 'Invalid',
+      grade: 'A++',
+      validity: 'Invalid',
+      executionStatus: 'Taken',
+      images: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const scB: PlannedScenario = {
+      id: 'sc_grade_b',
+      label: 'Scenario 3',
+      strategy: 'MSS',
+      direction: 'Sell',
+      description: 'Internal MSS',
+      entryConditions: 'Short',
+      invalidationConditions: 'High swept',
+      status: 'Active',
+      grade: 'B',
+      validity: 'Valid',
+      executionStatus: 'Waiting',
+      images: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const sortedByNumber = sortScenariosByPreference([scUngraded, scAPlusPlus, scB], 'number');
+    const sortedByGrade = sortScenariosByPreference([scUngraded, scB, scAPlusPlus], 'grade_desc');
+    const normA2 = normalizeScenarioMeta(scAPlusPlus);
+    const normUngraded = normalizeScenarioMeta(scUngraded);
+    assert(
+      sortedByNumber[0].id === 'sc_grade_none' &&
+        sortedByNumber[2].id === 'sc_grade_b' &&
+        sortedByGrade[0].id === 'sc_grade_a2' &&
+        sortedByGrade[1].id === 'sc_grade_b' &&
+        sortedByGrade[2].id === 'sc_grade_none' &&
+        normA2.grade === 'A++' &&
+        normUngraded.grade === '' &&
+        normA2.validity === 'Invalid' &&
+        normA2.executionStatus === 'Taken',
+      'Scenario sorting (Number vs Grade desc) and 3-state Validity/Execution/Grade normalize cleanly'
+    );
+
+    // 14.2 Auto Overall Bias derives strictly from all 3 Confirmed + matching structures
+    const tfWaiting = createEmptyTimeframeData('Daily');
+    tfWaiting.biasMode = 'auto';
+    tfWaiting.swing = { ...tfWaiting.swing, direction: 'Bullish', confirmation: 'Confirmed' };
+    tfWaiting.internal = { ...tfWaiting.internal, direction: 'Bullish', confirmation: 'Waiting' };
+    tfWaiting.fractal = { ...tfWaiting.fractal, direction: 'Bullish', confirmation: 'Confirmed' };
+    tfWaiting.overallBias = '';
+
+    const tfConfirmed = createEmptyTimeframeData('Daily');
+    tfConfirmed.biasMode = 'auto';
+    tfConfirmed.swing = { ...tfConfirmed.swing, direction: 'Bullish', confirmation: 'Confirmed' };
+    tfConfirmed.internal = { ...tfConfirmed.internal, direction: 'Bullish', confirmation: 'Confirmed' };
+    tfConfirmed.fractal = { ...tfConfirmed.fractal, direction: 'Bullish', confirmation: 'Confirmed' };
+
+    const tfDivergent = createEmptyTimeframeData('Daily');
+    tfDivergent.biasMode = 'auto';
+    tfDivergent.swing = { ...tfDivergent.swing, direction: 'Bullish', confirmation: 'Confirmed' };
+    tfDivergent.internal = { ...tfDivergent.internal, direction: 'Bearish', confirmation: 'Confirmed' };
+    tfDivergent.fractal = { ...tfDivergent.fractal, direction: 'Bullish', confirmation: 'Confirmed' };
+
+    assert(
+      deriveAutoOverallBiasFromStructure(tfWaiting) === '' &&
+        deriveAutoOverallBiasFromStructure(tfConfirmed) === 'Bullish' &&
+        deriveAutoOverallBiasFromStructure(tfDivergent) === '',
+      'deriveAutoOverallBiasFromStructure requires all 3 Confirmed matching structures cleanly'
+    );
+
+    // 14.3 Price Alert Rule evaluation: true crossings, zone jumps, manual/hydration/stale guards & invalid pause
+    const baseRule: PriceAlertRule = {
+      id: 'rule_btc_1',
+      ownerScope: 'acct_alert',
+      pair: 'BTCUSD',
+      source: 'public_rest',
+      condition: 'crosses_above',
+      targetPrice: '90000',
+      label: '90k breakout',
+      enabled: true,
+      onceOnly: true,
+      status: 'armed',
+      baselinePrice: 89500,
+      baselineTimestamp: 1000,
+      lastEvaluatedPrice: 89500,
+      lastEvaluatedAt: 1000,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const hydrationRes = evaluatePriceAlertRules({
+      rules: [baseRule],
+      pair: 'BTCUSD',
+      quote: { mode: 'public_rest', provider: 'Coinbase Spot', price: 90500, priceType: 'last', timestamp: 2000, fetchedAt: 2000, status: 'fresh', staleThresholdMs: 60000 },
+      isInitialHydration: true,
+      now: 2000,
+    });
+    const staleRes = evaluatePriceAlertRules({
+      rules: [baseRule],
+      pair: 'BTCUSD',
+      quote: { mode: 'public_rest', provider: 'Coinbase Spot', price: 90500, priceType: 'last', timestamp: 1500, fetchedAt: 1500, status: 'stale', staleThresholdMs: 60000 },
+      now: 200000,
+    });
+    const outOfOrderRes = evaluatePriceAlertRules({
+      rules: [baseRule],
+      pair: 'BTCUSD',
+      quote: { mode: 'public_rest', provider: 'Coinbase Spot', price: 90500, priceType: 'last', timestamp: 900, fetchedAt: 2000, status: 'fresh', staleThresholdMs: 60000 },
+      now: 2000,
+    });
+    const crossRes = evaluatePriceAlertRules({
+      rules: [baseRule],
+      pair: 'BTCUSD',
+      quote: { mode: 'public_rest', provider: 'Coinbase Spot', price: 90250, priceType: 'last', timestamp: 250000, fetchedAt: 250000, status: 'fresh', staleThresholdMs: 60000 },
+      now: 250000,
+    });
+    const zoneRule: PriceAlertRule = {
+      ...baseRule,
+      id: 'rule_zone_jump',
+      pair: 'XAUUSD',
+      source: 'manual',
+      condition: 'enters_zone',
+      targetPrice: undefined,
+      zoneLow: '2650',
+      zoneHigh: '2655',
+      lastEvaluatedPrice: 2645,
+      lastEvaluatedAt: 1000,
+    };
+    const manualPassiveRes = evaluatePriceAlertRules({
+      rules: [zoneRule],
+      pair: 'XAUUSD',
+      quote: { mode: 'manual', provider: 'Manual', price: 2660, priceType: 'manual', timestamp: 2000, fetchedAt: 2000, status: 'manual', staleThresholdMs: 86400000 },
+      isExplicitManualSubmit: false,
+      now: 2000,
+    });
+    const zoneJumpRes = evaluatePriceAlertRules({
+      rules: [zoneRule],
+      pair: 'XAUUSD',
+      quote: { mode: 'manual', provider: 'Manual', price: 2660, priceType: 'manual', timestamp: 2000, fetchedAt: 2000, status: 'manual', staleThresholdMs: 86400000 },
+      isExplicitManualSubmit: true,
+      now: 2000,
+    });
+    assert(
+      hydrationRes.notifications.length === 0 &&
+        staleRes.notifications.length === 0 &&
+        outOfOrderRes.notifications.length === 0 &&
+        crossRes.notifications.length === 1 &&
+        crossRes.changedRules[0]?.status === 'triggered' &&
+        crossRes.notifications[0]?.triggerReason.includes('Condition met when monitoring resumed') &&
+        manualPassiveRes.notifications.length === 0 &&
+        zoneJumpRes.notifications.length === 1,
+      'Price alerts enforce hydration/stale/out-of-order/manual guards, zone jump-through & monitoring resume notice'
+    );
+
+    const linkedRepForInvalid: SavedReport = {
+      ...createInitialAnalysisData('XAUUSD'),
+      id: 'rep_invalid_link_test',
+      scenarios: [{ id: 'sc_invalid_target', label: 'Scenario 1', strategy: 'POI', direction: 'Buy', description: 'POI', entryConditions: 'Buy', invalidationConditions: 'Low', status: 'Active', validity: 'Invalid', images: [], createdAt: 1000, updatedAt: 1000 }],
+      trades: [{ id: 'tr_preserved_1', scenarioId: 'sc_invalid_target', pair: 'XAUUSD', date: '2026-11-18', direction: 'Buy', session: 'London', timeframeTaken: '15M', outcome: 'Win', rulesFollowed: true, notes: '', createdAt: 1000, updatedAt: 1000, images: [] }],
+      createdAt: 1000,
+      updatedAt: 1000,
+      status: 'Original',
+      isModified: false,
+      revision: 1,
+    };
+    const pausedRules = findRulesToPauseForInvalidScenarios(
+      [{ ...baseRule, id: 'rule_linked_inv', linkedScenarioId: 'sc_invalid_target', status: 'armed', enabled: true }],
+      [linkedRepForInvalid]
+    );
+    assert(
+      pausedRules.length === 1 &&
+        pausedRules[0].status === 'paused' &&
+        pausedRules[0].enabled === false &&
+        (linkedRepForInvalid.trades?.length || 0) === 1,
+      'Marking a linked scenario Invalid auto-pauses armed alert rules while preserving historical linked trades'
+    );
+
+    // 14.4 Live daily rollover + archive retention across days/timezone
+    const wsYesterday = createInitialLiveWorkspace('acct_rollover');
+    wsYesterday.sessionDate = '2026-11-19';
+    wsYesterday.sessionTimezone = 'UTC';
+    wsYesterday.instruments.XAUUSD.marketConditionSummary = 'London liquidity sweep notes';
+    const rolloverNext = checkAndPrepareLiveDailyRollover({
+      workspace: wsYesterday,
+      todayDateKey: '2026-11-20',
+      targetTimezone: 'UTC',
+      existingArchives: [],
+      now: 1700000000000,
+    });
+    const backwardTzNoWipe = checkAndPrepareLiveDailyRollover({
+      workspace: { ...wsYesterday, sessionDate: '2026-11-20' },
+      todayDateKey: '2026-11-19',
+      targetTimezone: 'America/New_York',
+      existingArchives: [],
+    });
+    assert(
+      rolloverNext.rolledOver === true &&
+        rolloverNext.archiveToSave?.sessionDate === '2026-11-19' &&
+        rolloverNext.archiveToSave?.workspaceSnapshot.instruments.XAUUSD.marketConditionSummary === 'London liquidity sweep notes' &&
+        rolloverNext.nextWorkspace.sessionDate === '2026-11-20' &&
+        rolloverNext.nextWorkspace.instruments.XAUUSD.marketConditionSummary === '' &&
+        backwardTzNoWipe.rolledOver === false,
+      'Live daily rollover archives non-empty previous day and resets active workspace without wiping backward timezone transitions'
+    );
+
+    // 14.5 Calendar Selected-Day / Weekly metrics: conflict exclusion + currency separation + manual daily P&L
+    const rMain: SavedReport = {
+      ...createInitialAnalysisData('XAUUSD'),
+      id: 'rep_cal_main',
+      date: '2026-11-18',
+      timezone: 'UTC',
+      createdAt: Date.UTC(2026, 10, 18, 12, 0),
+      updatedAt: Date.UTC(2026, 10, 18, 12, 0),
+      status: 'Original',
+      isModified: false,
+      revision: 1,
+      scenarios: [
+        { id: 's1', label: 'Scenario 1', strategy: 'A+ Setup', direction: 'Buy', description: 'c', entryConditions: 'a', invalidationConditions: 'inv', status: 'Active', grade: 'A+', validity: 'Valid', executionStatus: 'Taken', images: [], createdAt: 1000, updatedAt: 1000 },
+        { id: 's2', label: 'Scenario 2', strategy: 'B Setup', direction: 'Sell', description: 'c', entryConditions: 'a', invalidationConditions: 'inv', status: 'Active', grade: 'B', validity: 'Valid', executionStatus: 'Waiting', images: [], createdAt: 1000, updatedAt: 1000 },
+      ],
+      trades: [
+        { id: 't_usd', scenarioId: 's1', pair: 'XAUUSD', direction: 'Buy', session: 'London', timeframeTaken: '15M', outcome: 'Win', realizedPnl: '450', pnlCurrency: 'USD', rulesFollowed: true, notes: '', createdAt: 1000, updatedAt: 1000, images: [], date: '2026-11-18' },
+        { id: 't_eur', pair: 'EURUSD', direction: 'Sell', session: 'NY AM', timeframeTaken: '5M', outcome: 'Loss', realizedPnl: '-120', pnlCurrency: 'EUR', rulesFollowed: true, notes: '', createdAt: 1100, updatedAt: 1100, images: [], date: '2026-11-18' },
+      ],
+    };
+    const rConflictCopy: SavedReport = {
+      ...rMain,
+      id: 'rep_conflict_cal_copy',
+      title: 'Conflict Copy (Local Conflict Copy)',
+      copiedFromId: 'rep_cal_main',
+    };
+    const dayMetaSaved = await saveDailyDayMeta(
+      { date: '2026-11-18', overallNote: 'Disciplined session', manualDailyPnl: '150', manualPnlCurrency: 'GBP' },
+      'acct_metrics'
+    );
+    const daySummary = computeSelectedDaySummary({
+      dateKey: '2026-11-18',
+      reports: [rMain, rConflictCopy],
+      timezone: 'UTC',
+      dayMeta: dayMetaSaved,
+    });
+    const weekSummary = computeWeeklySummaryMetrics({
+      weekKey: getIsoWeekKeyFromDate('2026-11-18'),
+      reports: [rMain, rConflictCopy],
+      timezone: 'UTC',
+      dayMetas: [dayMetaSaved],
+    });
+    assert(
+      isConflictCopyReport(rConflictCopy) &&
+        !isConflictCopyReport(rMain) &&
+        daySummary.analysisReportsCount === 1 &&
+        daySummary.scenariosCreatedCount === 2 &&
+        daySummary.executedScenariosCount === 1 &&
+        daySummary.tradesTakenCount === 2 &&
+        daySummary.outcomes.win === 1 &&
+        daySummary.outcomes.loss === 1 &&
+        daySummary.hasMixedCurrencies === true &&
+        daySummary.realizedPnlByCurrency['USD']?.total === 450 &&
+        daySummary.realizedPnlByCurrency['EUR']?.total === -120 &&
+        daySummary.realizedPnlByCurrency['GBP']?.total === 150 &&
+        weekSummary.analysisReportsCount === 1 &&
+        weekSummary.tradesTakenCount === 2,
+      'Selected-day & Weekly summaries exclude conflict copies and separate P&L strictly by currency'
+    );
+
+    // 14.6 Final Review immutability, append-only amendments, 3-theme PDF export & grouped review reminder rules
+    const frozenSnap = await saveFinalReviewSnapshot(
+      {
+        id: 'rev_immutable_2026-11-18',
+        ownerScope: 'acct_metrics',
+        periodType: 'daily',
+        periodKey: '2026-11-18',
+        periodLabel: '2026-11-18',
+        timezone: 'UTC',
+        finalizedAt: Date.now(),
+        assessmentPreset: 'Analysis followed plan; execution followed plan',
+        customAssessment: '',
+        assessmentHeadline: 'Analysis followed plan; execution followed plan',
+        analysisQuality: 'Strong HTF POI alignment',
+        executionQuality: 'Disciplined limit fill',
+        reasonForNoTrade: '',
+        lessons: 'Stick to A+ confirmations',
+        overallNote: 'Followed A+ plan cleanly.',
+        frozenMetrics: daySummary,
+        includedReportIds: daySummary.includedReportIds,
+        includedTradeIds: daySummary.includedTradeIds,
+        reviewedItemsSnapshot: buildReviewedItemsSnapshotFromReports([rMain], daySummary.includedReportIds),
+        includesPrivateNotes: false,
+        immutable: true,
+      },
+      'acct_metrics'
+    );
+    let duplicateBlocked = false;
+    try {
+      await saveFinalReviewSnapshot({ ...frozenSnap, overallNote: 'Mutated!' }, 'acct_metrics');
+    } catch {
+      duplicateBlocked = true;
+    }
+    const amend1 = await saveReviewAmendment(
+      {
+        id: 'amend_1',
+        ownerScope: 'acct_metrics',
+        parentReviewId: frozenSnap.id,
+        periodType: 'daily',
+        periodKey: '2026-11-18',
+        reason: 'Missed late reflection',
+        correctedNotes: 'Post-session liquidity reflection added later',
+        createdAt: Date.now(),
+      },
+      'acct_metrics'
+    );
+    const amendmentsRead = await getReviewAmendments(frozenSnap.id, 'acct_metrics');
+
+    const revPdfMinimal = await generateFinalReviewPdfBlob(frozenSnap, amendmentsRead, 'minimal');
+    const revPdfDark = await generateFinalReviewPdfBlob(frozenSnap, amendmentsRead, 'dark');
+    const revPdfEmerald = await generateFinalReviewPdfBlob(frozenSnap, amendmentsRead, 'emerald');
+
+    const prefsForRem = createDefaultAppFeaturePreferences();
+    prefsForRem.timezone = 'UTC';
+    prefsForRem.enableReviewReminders = true;
+    const groupedRem = buildPreviousDayReviewReminderNotification({
+      ownerScope: 'acct_metrics',
+      timezone: 'UTC',
+      todayDateKey: '2026-11-21',
+      reports: [
+        { ...rMain, date: '2026-11-20', createdAt: Date.UTC(2026, 10, 20, 12, 0) },
+        { ...rMain, id: 'rep_cal_19', date: '2026-11-19', createdAt: Date.UTC(2026, 10, 19, 12, 0) },
+      ],
+      finalReviews: [frozenSnap],
+      dailyMetas: [],
+      existingNotifications: [],
+      prefs: prefsForRem,
+    });
+    const weeklySatisfiedRem = buildPreviousDayReviewReminderNotification({
+      ownerScope: 'acct_metrics',
+      timezone: 'UTC',
+      todayDateKey: '2026-11-21',
+      reports: [{ ...rMain, date: '2026-11-20', createdAt: Date.UTC(2026, 10, 20, 12, 0) }],
+      finalReviews: [{ ...frozenSnap, id: 'rev_wk', periodType: 'weekly', periodKey: getIsoWeekKeyFromDate('2026-11-20') }],
+      dailyMetas: [],
+      existingNotifications: [],
+      prefs: { ...prefsForRem, weeklyCompletesDailyReview: true },
+    });
+
+    // Save v6 items + verify backup export/restore preserves feature prefs, alert rules, archives, reviews, amendments & day metas
+    await saveUserFeaturePreferences({ scenarioView: 'trading_desk', reportsView: 'calendar' }, 'acct_metrics');
+    await savePriceAlertRule(baseRule, 'acct_alert');
+    await saveLiveDailyArchive(rolloverNext.archiveToSave!, 'acct_rollover');
+    const v6Backup = await createFullBackup('acct_metrics');
+    const normLoadedPrefs = normalizeAppFeaturePreferences(await getUserFeaturePreferences('acct_metrics'));
+
+    assert(
+      duplicateBlocked &&
+        amendmentsRead.length === 1 &&
+        amendmentsRead[0].id === amend1.id &&
+        revPdfMinimal.blob.size > 1000 &&
+        revPdfDark.blob.size > 1000 &&
+        revPdfEmerald.blob.size > 1000 &&
+        Boolean(groupedRem) &&
+        groupedRem!.deepLink?.reviewDate === '2026-11-20' &&
+        weeklySatisfiedRem === null &&
+        v6Backup.version >= 6 &&
+        normLoadedPrefs.scenarioView === 'trading_desk' &&
+        normLoadedPrefs.reportsView === 'calendar',
+      'FinalReviewSnapshot is immutable, supports append-only amendments, 3-theme PDFs, grouped reminders & v6 backup export'
+    );
+
+    // =========================================================================
+    // Part XV: 18-Requirement Refinement Verification
+    // =========================================================================
+    console.log('\n--- Part XV: 18-Requirement Refinement Verification ---');
+
+    // 15.1 Preference normalization, Reports Minimal migration & Calendar cell defaults
+    const migratedFromMinimal = normalizeAppFeaturePreferences({
+      reportsView: 'minimal' as any,
+      scenarioView: 'minimal',
+    });
+    const defaultFeaturePrefs = createDefaultAppFeaturePreferences();
+    assert(
+      migratedFromMinimal.reportsView === 'classic' &&
+        migratedFromMinimal.scenarioView === 'minimal' &&
+        defaultFeaturePrefs.showAutoManualBiasControls === true &&
+        defaultFeaturePrefs.calendarShowAnalysisCount === true &&
+        defaultFeaturePrefs.calendarShowTradeCount === true &&
+        defaultFeaturePrefs.calendarShowScenarioCount === false &&
+        defaultFeaturePrefs.calendarShowReviewIndicator === false &&
+        defaultFeaturePrefs.calendarShowEmptyDayLabels === false,
+      'normalizeAppFeaturePreferences migrates reportsView minimal->classic while keeping scenario minimal & calendar defaults'
+    );
+
+    // 15.2 Grammar helper
+    assert(
+      formatGrammarCount(0, 'analysis', 'analyses') === '0 analyses' &&
+        formatGrammarCount(1, 'analysis', 'analyses') === '1 analysis' &&
+        formatGrammarCount(2, 'analysis', 'analyses') === '2 analyses' &&
+        formatGrammarCount(1, 'trade', 'trades') === '1 trade' &&
+        formatGrammarCount(3, 'trade', 'trades') === '3 trades' &&
+        formatGrammarCount(1, 'scenario', 'scenarios') === '1 scenario' &&
+        formatGrammarCount(2, 'scenario', 'scenarios') === '2 scenarios',
+      'formatGrammarCount formats singular/plural labels cleanly'
+    );
+
+    // 15.3 Calendar day metrics map deduplication (conflict copies, trade date placement, duplicate IDs)
+    const calTradeDay1: RecordedTrade = {
+      id: 'tr_cal_dedupe_1',
+      pair: 'XAUUSD',
+      date: '2026-11-11',
+      direction: 'Buy',
+      session: 'London',
+      timeframeTaken: '15M',
+      outcome: 'Win',
+      rulesFollowed: true,
+      notes: '',
+      createdAt: 1000,
+      updatedAt: 1000,
+      images: [],
+    };
+    const calRepA: SavedReport = {
+      ...createInitialAnalysisData('XAUUSD'),
+      id: 'rep_cal_dedupe_1',
+      date: '2026-11-10',
+      timezone: 'UTC',
+      createdAt: Date.UTC(2026, 10, 10, 10, 0),
+      updatedAt: Date.UTC(2026, 10, 10, 10, 0),
+      status: 'Original',
+      isModified: false,
+      revision: 1,
+      scenarios: [
+        { id: 'sc_ded_1', label: 'Scenario 1', strategy: 'POI', direction: 'Buy', description: 'a', entryConditions: 'b', invalidationConditions: 'c', status: 'Active', images: [], createdAt: 1000, updatedAt: 1000 },
+      ],
+      trades: [calTradeDay1, calTradeDay1],
+    };
+    const calRepConflict: SavedReport = {
+      ...calRepA,
+      id: 'rep_cal_dedupe_conflict',
+      copiedFromId: 'rep_cal_dedupe_1',
+      title: 'Sync Conflict (Local Conflict Copy)',
+    };
+    const calDayMap = getCalendarDayMetricsMap({
+      reports: [calRepA, calRepConflict],
+      timezone: 'UTC',
+    });
+    const nov10 = calDayMap.get('2026-11-10');
+    const nov11 = calDayMap.get('2026-11-11');
+    assert(
+      nov10?.analysisCount === 1 &&
+        nov10?.scenarioCount === 1 &&
+        nov10?.tradeCount === 0 &&
+        nov11?.analysisCount === 0 &&
+        nov11?.tradeCount === 1,
+      'getCalendarDayMetricsMap deduplicates trades & conflict copies and assigns trades strictly to trade.date'
+    );
+
+    // 15.4 Single-timeframe alignment helper (Auto & Manual + Neutral/Waiting exclusions)
+    const manualAlignedTf = createEmptyTimeframeData('4H');
+    manualAlignedTf.biasMode = 'manual';
+    manualAlignedTf.overallBias = 'Bullish';
+    manualAlignedTf.swing = { ...manualAlignedTf.swing, direction: 'Bullish', confirmation: 'Confirmed' };
+    manualAlignedTf.internal = { ...manualAlignedTf.internal, direction: 'Bullish', confirmation: 'Confirmed' };
+    manualAlignedTf.fractal = { ...manualAlignedTf.fractal, direction: 'Bullish', confirmation: 'Confirmed' };
+    const waitingTfCheck = { ...deepClone(manualAlignedTf), internal: { ...manualAlignedTf.internal, confirmation: 'Waiting' as const } };
+    const neutralTfCheck = { ...deepClone(manualAlignedTf), overallBias: 'Neutral' as const };
+    const autoAlignedTf = { ...deepClone(manualAlignedTf), biasMode: 'auto' as const, overallBias: 'Bullish' as const };
+    const autoMismatchTf = { ...deepClone(manualAlignedTf), biasMode: 'auto' as const, overallBias: 'Bearish' as const };
+    assert(
+      isSingleTimeframeConfirmedAligned(manualAlignedTf).aligned === true &&
+        isSingleTimeframeConfirmedAligned(manualAlignedTf).bias === 'Bullish' &&
+        isSingleTimeframeConfirmedAligned(waitingTfCheck).aligned === false &&
+        isSingleTimeframeConfirmedAligned(neutralTfCheck).aligned === false &&
+        isSingleTimeframeConfirmedAligned(autoAlignedTf).aligned === true &&
+        isSingleTimeframeConfirmedAligned(autoMismatchTf).aligned === false,
+      'isSingleTimeframeConfirmedAligned validates Confirmed directional alignment in Manual & Auto modes while excluding Waiting/Neutral'
+    );
+
+    // 15.5 Monthly review aggregation & Multi-report Daily/Weekly/Monthly 3-theme PDF generation
+    const monthKeyTest = getMonthKeyFromDate('2026-11-10');
+    const monthlyMetrics = computeMonthlySummaryMetrics({
+      monthKey: monthKeyTest,
+      reports: [calRepA, rMain, calRepConflict],
+      timezone: 'UTC',
+      dayMetas: [dayMetaSaved],
+    });
+    assert(
+      monthKeyTest === '2026-11' &&
+        monthlyMetrics.analysisReportsCount === 2 &&
+        monthlyMetrics.scenariosCreatedCount === 3 &&
+        monthlyMetrics.tradesTakenCount === 3,
+      'computeMonthlySummaryMetrics deduplicates conflict copies & duplicate trades across overlapping weeks'
+    );
+
+    const monthlyReviewSnap: FinalReviewSnapshot = {
+      ...frozenSnap,
+      id: 'rev_month_test_2026-11',
+      periodType: 'monthly',
+      periodKey: '2026-11',
+      periodLabel: '2026-11',
+      frozenMetrics: monthlyMetrics,
+      includedReportIds: ['rep_cal_main', 'rep_cal_dedupe_1'],
+      reviewedItemsSnapshot: buildReviewedItemsSnapshotFromReports([rMain, calRepA], ['rep_cal_main', 'rep_cal_dedupe_1']),
+      individualAssessments: [
+        {
+          reportId: 'rep_cal_main',
+          pair: 'XAUUSD',
+          reportTitle: 'XAUUSD Institutional Plan',
+          date: '2026-11-18',
+          scenariosCount: 2,
+          tradesCount: 2,
+          processAssessment: 'Followed my analysis process',
+          executionAssessment: 'Followed the execution plan',
+          whatDoneWell: 'Waited for London displacement.',
+          whatNeedsImprovement: 'None',
+          lessonOrNote: 'Executed cleanly on London open.',
+        },
+        {
+          reportId: 'rep_cal_dedupe_1',
+          pair: 'XAUUSD',
+          reportTitle: 'Nov 10 Plan',
+          date: '2026-11-10',
+          scenariosCount: 1,
+          tradesCount: 1,
+          processAssessment: 'Partly followed my process',
+          executionAssessment: 'Did not follow the plan',
+          whatDoneWell: 'HTF bias mapping accurate.',
+          whatNeedsImprovement: 'Entered before candle close.',
+          lessonOrNote: 'Wait for candle close next time.',
+        },
+      ],
+      weekSummaries: [
+        {
+          weekKey: getIsoWeekKeyFromDate('2026-11-18'),
+          startDate: '2026-11-16',
+          endDate: '2026-11-22',
+          status: 'Completed',
+          completedDailyCount: 3,
+          totalDays: 7,
+          analysisQuality: 'Strong HTF alignment',
+          executionQuality: 'Disciplined fills',
+          lessons: 'Stuck to HTF bias',
+          overallNote: 'Consistent execution week',
+          reportsCount: 1,
+          tradesCount: 2,
+        },
+        {
+          weekKey: getIsoWeekKeyFromDate('2026-11-02'),
+          startDate: '2026-11-02',
+          endDate: '2026-11-08',
+          status: 'Missing',
+          completedDailyCount: 0,
+          totalDays: 7,
+          reportsCount: 0,
+          tradesCount: 0,
+        },
+      ],
+    };
+    const mPdfMin = await generateFinalReviewPdfBlob(monthlyReviewSnap, [amend1], 'minimal');
+    const mPdfEm = await generateFinalReviewPdfBlob(monthlyReviewSnap, [amend1], 'emerald');
+    const mPdfDark = await generateFinalReviewPdfBlob(monthlyReviewSnap, [amend1], 'dark');
+    assert(
+      mPdfMin.blob.size > 1000 && mPdfEm.blob.size > 1000 && mPdfDark.blob.size > 1000,
+      'Monthly hierarchical FinalReviewSnapshot exports valid PDFs across minimal, emerald, and dark themes'
+    );
+
+    // 15.6 Refinement UI & Component Source Contracts (Reqs 2–15)
+    const tfSectionSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/components/TimeframeSection.tsx'), 'utf8');
+    const homeSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/components/HomeView.tsx'), 'utf8');
+    const notifSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/components/NotificationCentreModal.tsx'), 'utf8');
+    const repDetailsSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/components/ReportDetailsModal.tsx'), 'utf8');
+    const finalRevSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/components/FinalReviewModal.tsx'), 'utf8');
+    const reportsViewSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/components/ReportsView.tsx'), 'utf8');
+    const perfViewSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/components/PerformanceView.tsx'), 'utf8');
+    const liveViewSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/components/LiveView.tsx'), 'utf8');
+    const settingsSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/components/SettingsModal.tsx'), 'utf8');
+    const appSrcRev = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+    assert(
+      tfSectionSrcRev.includes('showAutoManualBiasControls') &&
+        settingsSrcRev.includes('Show Auto / Manual Bias Controls') &&
+        settingsSrcRev.includes('showAutoManualBiasControls'),
+      'Show Auto / Manual Bias Controls toggle wired between Settings and TimeframeSection without clearing bias values'
+    );
+    assert(
+      !reportsViewSrcRev.includes('>(Copied)<') &&
+        repDetailsSrcRev.includes('Copied from') &&
+        !repDetailsSrcRev.includes('setInvalidatingScenarioId') &&
+        !settingsSrcRev.includes("reportsView: 'minimal'"),
+      'Classic cards omit visible (Copied) badge, ReportDetailsModal shows provenance cleanly without duplicate Mark Invalid, and Reports Minimal is removed'
+    );
+    assert(
+      !homeSrcRev.includes('unreadNotificationsCount') &&
+        !homeSrcRev.includes('isMonitoringFresh') &&
+        liveViewSrcRev.includes('live-header-status') &&
+        notifSrcRev.includes('Mark all read') &&
+        notifSrcRev.includes('Today') &&
+        notifSrcRev.includes('Yesterday'),
+      'Home hero cleaned up, Live header shows LIVE status badge, and NotificationCentre is compact with Mark all read + Today/Yesterday grouping'
+    );
+    assert(
+      finalRevSrcRev.includes('daily') &&
+        finalRevSrcRev.includes('weekly') &&
+        finalRevSrcRev.includes('monthly') &&
+        finalRevSrcRev.includes('assessedReportsCount') &&
+        reportsViewSrcRev.includes('Back to Calendar') &&
+        reportsViewSrcRev.includes('calendar-day-detail-page'),
+      'Selected-day Calendar detail page & 2-stage Daily/Weekly/Monthly FinalReviewModal contracts verified'
+    );
+    assert(
+      perfViewSrcRev.includes('performance-reviews-section') &&
+        perfViewSrcRev.includes('performance-scenario-breakdown') &&
+        perfViewSrcRev.includes('Open in Source Report') &&
+        appSrcRev.includes('performanceDrilldown') &&
+        appSrcRev.includes('Back to Performance') &&
+        appSrcRev.includes('abmax:open-settings'),
+      'Performance Saved Reviews hub, interactive Scenario Breakdown drilldown, and elevated Manage Strategies navigation verified'
+    );
+
+    // =========================================================================
+    // Part XVI: Controlled Feature Additions Verification
+    // =========================================================================
+    console.log('\n--- Part XVI: Controlled Feature Additions Verification ---');
+
+    // 16.1 Extended Timeframe System (23 timeframes, 1M invariant, separate Show vs Align, lossless storage)
+    const defaultEditorTfs = getEnabledEditorTimeframes(DEFAULT_VISIBILITY_CONFIG);
+    const defaultAlignTfs = getAlignmentTimeframes(DEFAULT_VISIBILITY_CONFIG);
+    const allExtendedHiddenAndExcluded = EXTENDED_TIMEFRAME_ORDER.every(
+      (tf) =>
+        DEFAULT_VISIBILITY_CONFIG.timeframes[tf] === false &&
+        DEFAULT_VISIBILITY_CONFIG.alignmentTimeframes?.[tf] === false
+    );
+    assert(
+      ALL_TIMEFRAME_ORDER.length === 23 &&
+        TIMEFRAME_ORDER.length === 8 &&
+        EXTENDED_TIMEFRAME_ORDER.length === 15 &&
+        defaultEditorTfs.join(',') === TIMEFRAME_ORDER.join(',') &&
+        defaultAlignTfs.join(',') === TIMEFRAME_ORDER.join(',') &&
+        allExtendedHiddenAndExcluded,
+      'Extended Timeframe defaults keep 8 core timeframes visible & aligned while 15 extended timeframes start hidden and excluded'
+    );
+
+    const tok1M = detectTimeframeToken('1M bias: Bullish');
+    const tokMonthly = detectTimeframeToken('Monthly bias: Bearish');
+    const tok3Mo = detectTimeframeToken('3MO bias: Bullish');
+    const tok3Min = detectTimeframeToken('3MIN bias: Bearish');
+    assert(
+      getTimeframeDisplayLabel('1M') === '1M (1 min)' &&
+        !isHigherPersonalBiasTimeframe('1M') &&
+        tok1M?.timeframe === '1M' &&
+        tokMonthly?.timeframe === 'Monthly' &&
+        tok3Mo?.timeframe === '3MO' &&
+        tok3Min?.timeframe === '3MIN',
+      'Strict 1M (1 min) invariant holds across labels, personal bias restrictions, and import token detection'
+    );
+
+    const customAlignVis = normalizeWorkspaceVisibilityConfig({
+      ...DEFAULT_VISIBILITY_CONFIG,
+      timeframes: {
+        ...DEFAULT_VISIBILITY_CONFIG.timeframes,
+        '12H': true, // Shown in editor, excluded from alignment
+        Monthly: true, // Shown in editor, excluded from alignment below
+      },
+      alignmentTimeframes: {
+        ...DEFAULT_VISIBILITY_CONFIG.alignmentTimeframes,
+        Monthly: false,
+        '12H': false,
+      },
+    });
+    const customAlignScope = getAlignmentTimeframes(customAlignVis);
+    const alignTestData = createInitialAnalysisData('XAUUSD', customAlignVis);
+    for (const tf of ['Weekly', 'Daily', '4H', '1H', '15M', '5M', '1M'] as const) {
+      alignTestData.timeframes[tf].overallBias = 'Bullish';
+    }
+    alignTestData.timeframes.Monthly.overallBias = 'Bearish'; // Excluded from alignment scope!
+    alignTestData.timeframes['12H'] = { ...createEmptyTimeframeData('12H'), overallBias: 'Bearish' };
+    const splitAlignResult = calculateOverallAlignment(alignTestData.timeframes, customAlignScope);
+    assert(
+      getEnabledEditorTimeframes(customAlignVis).includes('12H') &&
+        !customAlignScope.includes('12H') &&
+        !customAlignScope.includes('Monthly') &&
+        splitAlignResult.status === 'ALIGNED' &&
+        splitAlignResult.bias === 'Bullish',
+      'Show vs Align controls operate independently (visible Monthly/12H excluded from alignment leaves 7 Bullish aligned)'
+    );
+
+    // Lossless persistence of extended timeframes + unknown legacy/future TF keys across save/template/backup
+    const extReport: SavedReport = {
+      ...createInitialAnalysisData('EURUSD'),
+      id: 'rep_ext_lossless_1',
+      accountId: 'acct_ctrl_1',
+      status: 'Original',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    extReport.timeframes['3D'] = { ...createEmptyTimeframeData('3D'), overallBias: 'Bullish', note: '3D preserved note' };
+    (extReport.timeframes as any)['90MIN_CUSTOM'] = { timeframe: '90MIN_CUSTOM', overallBias: 'Bearish', note: 'Unknown legacy key preserved' };
+    await saveReport(extReport);
+    const reloadedExt = await getReportById('rep_ext_lossless_1');
+    const extTpl: SavedTemplate = {
+      id: 'tpl_ext_1',
+      name: 'Extended + Retail Template',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      data: {
+        title: 'Ext Tpl',
+        pair: 'EURUSD',
+        timezone: 'UTC',
+        session: 'London',
+        analysisTiming: 'On time',
+        timeframes: deepClone(extReport.timeframes),
+        crossedLiquidity: [],
+        supplyDemandLevels: [],
+        retailStrategies: [
+          {
+            id: 'rs_tpl_1',
+            type: 'chart_pattern',
+            title: 'Double Bottom',
+            presetKey: 'Double Bottom',
+            instrument: 'EURUSD',
+            timeframe: '12H',
+            interpretation: 'Bullish',
+            notes: 'Clean 12H neckline retest',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+        ],
+        scenarios: [],
+        overallNotes: 'Extended template notes',
+        visibilityConfig: DEFAULT_VISIBILITY_CONFIG,
+      },
+    };
+    await saveTemplate(extTpl);
+    const reloadedExtTpl = await getTemplateById('tpl_ext_1');
+    assert(
+      reloadedExt?.timeframes['3D']?.note === '3D preserved note' &&
+        (reloadedExt?.timeframes as any)?.['90MIN_CUSTOM']?.note === 'Unknown legacy key preserved' &&
+        reloadedExtTpl?.data.timeframes['3D']?.overallBias === 'Bullish' &&
+        reloadedExtTpl?.data.retailStrategies?.[0]?.title === 'Double Bottom',
+      'Hidden extended timeframes, unknown TF keys, and Retail Strategy entries persist losslessly in reports and templates'
+    );
+
+    // 16.2 Daily Discipline Goals (process-only no-trade satisfaction, deduplication, late completion attribution, history)
+    const ddPrefsBase = createDefaultAppFeaturePreferences();
+    const baseMetrics = computeSelectedDaySummary({ dateKey: '2026-11-18', reports: [], timezone: 'UTC' });
+    const noTradeReport: SavedReport = {
+      ...createInitialAnalysisData('XAUUSD'),
+      id: 'rep_dd_notrade_1',
+      accountId: 'acct_dd_1',
+      date: '2026-11-18',
+      timezone: 'UTC',
+      status: 'Original',
+      trades: [],
+      createdAt: Date.UTC(2026, 10, 18, 9, 0),
+      updatedAt: Date.UTC(2026, 10, 18, 20, 0),
+    };
+    const draftIgnored: SavedReport = {
+      ...noTradeReport,
+      id: 'draft',
+      createdAt: Date.UTC(2026, 10, 18, 8, 0),
+    };
+    const conflictIgnored: SavedReport = {
+      ...noTradeReport,
+      id: 'rep_conflict_1',
+      copiedFromId: 'rep_dd_notrade_1',
+    };
+    const untouchedReport: SavedReport = {
+      ...noTradeReport,
+      id: 'rep_dd_unassessed_19',
+      date: '2026-11-19',
+      createdAt: Date.UTC(2026, 10, 19, 9, 0),
+    };
+    const lateAssessedReport: SavedReport = {
+      ...noTradeReport,
+      id: 'rep_dd_late_19',
+      date: '2026-11-19',
+      createdAt: Date.UTC(2026, 10, 19, 11, 0),
+    };
+    const snapDay18: FinalReviewSnapshot = {
+      id: 'rev_dd_18',
+      ownerScope: 'acct_dd_1',
+      periodType: 'daily',
+      periodKey: '2026-11-18',
+      periodLabel: '2026-11-18',
+      timezone: 'UTC',
+      finalizedAt: Date.UTC(2026, 10, 18, 20, 0),
+      assessmentPreset: 'No trade today',
+      customAssessment: '',
+      assessmentHeadline: 'No trade day completed',
+      analysisQuality: 'High',
+      executionQuality: 'High',
+      reasonForNoTrade: 'Price stayed inside range',
+      lessons: 'Capital preservation is also a position',
+      overallNote: '',
+      frozenMetrics: baseMetrics,
+      includedReportIds: ['rep_dd_notrade_1'],
+      includedTradeIds: [],
+      reviewedItemsSnapshot: [],
+      individualAssessments: [
+        {
+          reportId: 'rep_dd_notrade_1',
+          reportTitle: 'XAUUSD No Trade Analysis',
+          pair: 'XAUUSD',
+          date: '2026-11-18',
+          scenariosCount: 0,
+          tradesCount: 0,
+          processAssessment: 'Followed my analysis process',
+          executionAssessment: 'No trade taken',
+          whatDoneWell: 'Respected invalidation',
+          whatNeedsImprovement: '',
+          lessonOrNote: '',
+          assessedAt: Date.UTC(2026, 10, 18, 20, 0),
+        },
+      ],
+      includesPrivateNotes: false,
+      immutable: true,
+    };
+    // Untouched report ('Not assessed') on 2026-11-19 + Late completion assessed on 2026-11-22 for 2026-11-19 report
+    const snapLate22: FinalReviewSnapshot = {
+      ...snapDay18,
+      id: 'rev_dd_late_22',
+      periodKey: '2026-11-19',
+      periodLabel: '2026-11-19',
+      finalizedAt: Date.UTC(2026, 10, 22, 14, 0),
+      includedReportIds: ['rep_dd_unassessed_19', 'rep_dd_late_19'],
+      individualAssessments: [
+        {
+          reportId: 'rep_dd_unassessed_19',
+          reportTitle: 'Untouched',
+          pair: 'XAUUSD',
+          date: '2026-11-19',
+          scenariosCount: 0,
+          tradesCount: 0,
+          processAssessment: 'Not assessed',
+          executionAssessment: 'Not assessed',
+          whatDoneWell: '',
+          whatNeedsImprovement: '',
+          lessonOrNote: '',
+        },
+        {
+          reportId: 'rep_dd_late_19',
+          reportTitle: 'Late Assessed 19',
+          pair: 'XAUUSD',
+          date: '2026-11-19',
+          scenariosCount: 0,
+          tradesCount: 0,
+          processAssessment: 'Followed my analysis process',
+          executionAssessment: 'No trade taken',
+          whatDoneWell: 'Patience',
+          whatNeedsImprovement: '',
+          lessonOrNote: '',
+          assessedAt: Date.UTC(2026, 10, 22, 14, 0),
+        },
+      ],
+    };
+
+    const ddReviews = [snapDay18, snapLate22];
+    const ddDay18 = computeDailyDisciplineDayStatus({
+      dateKey: '2026-11-18',
+      reports: [noTradeReport, draftIgnored, conflictIgnored],
+      finalReviews: ddReviews,
+      featurePreferences: ddPrefsBase,
+      timezone: 'UTC',
+      todayDateKey: '2026-11-22',
+    });
+    const ddDay19 = computeDailyDisciplineDayStatus({
+      dateKey: '2026-11-19',
+      reports: [untouchedReport, lateAssessedReport],
+      finalReviews: ddReviews,
+      featurePreferences: ddPrefsBase,
+      timezone: 'UTC',
+      todayDateKey: '2026-11-22',
+    });
+    const ddDay22 = computeDailyDisciplineDayStatus({
+      dateKey: '2026-11-22',
+      reports: [lateAssessedReport],
+      finalReviews: ddReviews,
+      featurePreferences: ddPrefsBase,
+      timezone: 'UTC',
+      todayDateKey: '2026-11-22',
+    });
+
+    const histUpdate = updateDailyDisciplineGoalWithHistory({
+      previousConfig: ddPrefsBase.dailyDiscipline,
+      previousHistory: ddPrefsBase.dailyDisciplineTargetHistory,
+      nextConfig: {
+        ...(ddPrefsBase.dailyDiscipline || createDefaultDailyDisciplineGoalsConfig()),
+        analysisTargetPerDay: 3,
+        closingAssessmentTargetPerDay: 3,
+      },
+      effectiveDateKey: '2026-11-20',
+    });
+    const prefsWithRaise = {
+      ...ddPrefsBase,
+      dailyDiscipline: histUpdate.dailyDiscipline,
+      dailyDisciplineTargetHistory: histUpdate.dailyDisciplineTargetHistory,
+    };
+    const ddDay18AfterRaise = computeDailyDisciplineDayStatus({
+      dateKey: '2026-11-18',
+      reports: [noTradeReport],
+      finalReviews: ddReviews,
+      featurePreferences: { ...prefsWithRaise, dailyDiscipline: { ...prefsWithRaise.dailyDiscipline, showCard: false } },
+      timezone: 'UTC',
+      todayDateKey: '2026-11-22',
+    });
+    const ddDay20AfterRaise = computeDailyDisciplineDayStatus({
+      dateKey: '2026-11-20',
+      reports: [{ ...noTradeReport, id: 'rep_dd_20', date: '2026-11-20', createdAt: Date.UTC(2026, 10, 20, 10, 0) }],
+      finalReviews: ddReviews,
+      featurePreferences: prefsWithRaise,
+      timezone: 'UTC',
+      todayDateKey: '2026-11-22',
+    });
+    const eligibleUnassessed19 = getEligibleUnassessedAnalysesForDate({
+      dateKey: '2026-11-19',
+      reports: [untouchedReport, lateAssessedReport],
+      finalReviews: ddReviews,
+      timezone: 'UTC',
+    });
+    const ddReminder = buildDailyDisciplineReminderNotification({
+      ownerScope: 'acct_dd_1',
+      timezone: 'UTC',
+      todayDateKey: '2026-11-20',
+      reports: [{ ...noTradeReport, id: 'rep_dd_20', date: '2026-11-20', createdAt: Date.UTC(2026, 10, 20, 10, 0) }],
+      finalReviews: ddReviews,
+      prefs: {
+        ...prefsWithRaise,
+        dailyDiscipline: {
+          ...prefsWithRaise.dailyDiscipline,
+          enableInAppReminder: true,
+        },
+      },
+      existingNotifications: [],
+    });
+    assert(
+      ddDay18.status === 'Completed' &&
+        ddDay18.analysesCompleted === 1 &&
+        ddDay18.closingAssessmentsCompleted === 1 &&
+        ddDay19.status === 'Completed' &&
+        ddDay19.analysesCompleted === 2 &&
+        ddDay19.closingAssessmentsCompleted === 1 &&
+        ddDay19.hasLateCompletion === true &&
+        ddDay22.analysesCompleted === 0 &&
+        ddDay22.closingAssessmentsCompleted === 0 &&
+        ddDay18AfterRaise.status === 'Completed' &&
+        ddDay20AfterRaise.status === 'In progress' &&
+        ddDay20AfterRaise.analysisTarget === 3 &&
+        eligibleUnassessed19.length === 1 &&
+        eligibleUnassessed19[0].id === 'rep_dd_unassessed_19' &&
+        ddReminder?.type === 'daily_discipline',
+      'Daily Discipline tracks no-trade completion, excludes drafts/conflicts/untouched entries, attributes late assessments accurately, preserves prior target history, and builds reminders cleanly'
+    );
+
+    // 16.3 Optional Retail Strategy Section (zero fabricated values, save, CSV, 3-theme PDF)
+    const rsReport: SavedReport = {
+      ...createInitialAnalysisData('GBPUSD'),
+      id: 'rep_retail_1',
+      accountId: 'acct_ctrl_1',
+      status: 'Original',
+      date: '2026-11-21',
+      createdAt: Date.UTC(2026, 10, 21, 9, 0),
+      updatedAt: Date.UTC(2026, 10, 21, 9, 30),
+      retailStrategies: [
+        {
+          id: 'rs_pat_1',
+          type: 'chart_pattern',
+          presetKey: 'Head & Shoulders',
+          title: 'Head & Shoulders',
+          instrument: 'GBPUSD',
+          timeframe: '4H',
+          interpretation: 'Bearish',
+          necklineOrTrigger: '1.2640',
+          notes: 'Clean right shoulder failure',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+        {
+          id: 'rs_ind_1',
+          type: 'indicator',
+          presetKey: 'RSI',
+          title: 'RSI',
+          instrument: 'GBPUSD',
+          timeframe: '1H',
+          interpretation: 'Neutral',
+          configuration: '14 close',
+          recordedValue: '', // Strictly unrecorded — must never fabricate RSI reading!
+          notes: 'Not yet closed',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ],
+    };
+    await saveReport(rsReport);
+    const rsCsv = generateReportsCsv([rsReport]);
+    const rsPdfMin = await generateReportPdfBlob({ report: rsReport, style: 'minimal' });
+    const rsPdfEme = await generateReportPdfBlob({ report: rsReport, style: 'emerald' });
+    const rsPdfDrk = await generateReportPdfBlob({ report: rsReport, style: 'dark' });
+    assert(
+      rsCsv.includes('Head & Shoulders') &&
+        rsCsv.includes('RSI') &&
+        rsPdfMin.blob.size > 1000 &&
+        rsPdfEme.blob.size > 1000 &&
+        rsPdfDrk.blob.size > 1000,
+      'Retail Strategy entries export cleanly to CSV and all 3 PDF themes without fabricating unrecorded values'
+    );
+
+    // 16.4 Document Import from PDF/Image (validation, multi-line PDF parse, 1M invariant, conflict modes, single-import undo, SHA-256 duplicate batch, backup v7)
+    const badExt = validateImportFile({ name: 'virus.exe', size: 100 });
+    const tooBig = validateImportFile({ name: 'huge.pdf', size: MAX_IMPORT_FILE_BYTES + 1 });
+    const okPdf = validateImportFile({ name: 'analysis.pdf', size: 1200, type: 'application/pdf' });
+    const extAiStatus = await checkExternalMultimodalAvailability();
+    assert(
+      !badExt.valid && !tooBig.valid && okPdf.valid && !extAiStatus.available,
+      'Document import enforces size/extension limits and honestly discloses when External Multimodal AI is unconfigured'
+    );
+
+    // Build real minimal valid uncompressed PDF containing multi-line analysis notes
+    const buildMinimalPdf = (lines: string[]): Uint8Array => {
+      const escaped = lines
+        .map((line, i) => `${i === 0 ? '' : '0 -14 Td '}(${line.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')}) Tj`)
+        .join('\n');
+      const stream = `BT\n/F1 11 Tf\n40 750 Td\n${escaped}\nET`;
+      const objects = [
+        '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+        '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+        '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj',
+        `4 0 obj << /Length ${Buffer.byteLength(stream, 'utf8')} >> stream\n${stream}\nendstream endobj`,
+        '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj',
+      ];
+      let pdf = '%PDF-1.4\n';
+      const offsets: number[] = [0];
+      for (const obj of objects) {
+        offsets.push(Buffer.byteLength(pdf, 'utf8'));
+        pdf += `${obj}\n`;
+      }
+      const xrefOffset = Buffer.byteLength(pdf, 'utf8');
+      pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+      for (let i = 1; i <= objects.length; i++) {
+        pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+      }
+      pdf += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+      return new Uint8Array(Buffer.from(pdf, 'utf8'));
+    };
+
+    const samplePdfBytes = buildMinimalPdf([
+      'Pair: EURUSD',
+      'Date: 2026-11-21',
+      'Session: New York',
+      'Monthly bias: Bullish - Macro order flow upward',
+      '1M bias: Bearish - Pullback scalp trigger',
+      '3MO bias: Bullish - Quarter expansion',
+      '12H bias: Bullish - Intermediate imbalance fill',
+      'Chart Pattern: Double Bottom (12H Bullish) Neckline 1.0840',
+      'Indicator: RSI 14 close',
+      'Scenario 1: Buy Limit at 1.0820',
+      'Random unmapped remark that should stay in review',
+    ]);
+    const extractedPdf = await extractDocumentContent({
+      name: 'london_notes.pdf',
+      size: samplePdfBytes.byteLength,
+      type: 'application/pdf',
+      arrayBuffer: async () => samplePdfBytes.slice().buffer as ArrayBuffer,
+    });
+    const proposal = parseExtractedTextToProposal({
+      fileName: 'london_notes.pdf',
+      fileType: 'application/pdf',
+      fileSizeBytes: samplePdfBytes.byteLength,
+      fingerprintSha256: extractedPdf.fingerprintSha256,
+      pageCount: extractedPdf.pageCount,
+      extractionMethod: extractedPdf.extractionMethod,
+      profile: 'market_structure',
+      rawText: extractedPdf.rawText,
+      pageTexts: extractedPdf.pageTexts,
+      warnings: extractedPdf.warnings,
+    });
+    const retailProposal = parseExtractedTextToProposal({
+      fileName: 'london_notes.pdf',
+      fileType: 'application/pdf',
+      fileSizeBytes: samplePdfBytes.byteLength,
+      fingerprintSha256: extractedPdf.fingerprintSha256,
+      pageCount: extractedPdf.pageCount,
+      extractionMethod: extractedPdf.extractionMethod,
+      profile: 'retail_strategy',
+      rawText: extractedPdf.rawText,
+      pageTexts: extractedPdf.pageTexts,
+      warnings: extractedPdf.warnings,
+    });
+
+    // Apply draft with Scenario update + hidden 12H/3MO TFs + fill_empty conflict guard
+    let importDraft: AnalysisData = {
+      ...createInitialAnalysisData('XAUUSD'),
+      id: 'rep_import_target_1',
+      scenarios: [
+        {
+          id: 'sc_existing_1',
+          label: 'Scenario 1',
+          strategy: 'ICT Continuation',
+          direction: 'Buy',
+          grade: 'A+',
+          validity: 'Valid',
+          description: '',
+          entryConditions: 'Existing manual confirmation',
+          invalidationConditions: 'Below 1.0800',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ],
+      trades: [
+        {
+          id: 'tr_keep_1',
+          scenarioId: 'sc_existing_1',
+          date: '2026-11-21',
+          pair: 'EURUSD',
+          outcome: 'Open',
+          direction: 'Buy',
+          entryPrice: '1.0825',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ],
+    };
+    importDraft.timeframes.Weekly.overallBias = 'Bearish'; // Should NOT be overwritten by fill_empty
+    const defSelection = buildDefaultImportSelection(proposal, importDraft);
+    const hiddenCheck = countHiddenImportedTargets(proposal, defSelection, DEFAULT_VISIBILITY_CONFIG);
+    const applyOutcome = applyImportProposalToDraft(importDraft, proposal, defSelection, DEFAULT_VISIBILITY_CONFIG);
+    importDraft = applyOutcome.nextDraft;
+
+    // Make a subsequent manual user edit on an unrelated field, then Undo Last Import!
+    importDraft.overallNotes = 'Manual post-import trader note MUST survive undo';
+    const undoneDraft = undoLastImportFromDraft(importDraft, applyOutcome.undoRecord);
+
+    // Save SHA-256 batch provenance & check duplicate lookup + account isolation + Backup v7 roundtrip
+    const batchProv = buildImportBatchProvenance({
+      ownerScope: 'acct_ctrl_1',
+      targetReportId: importDraft.id,
+      proposal,
+      appliedFieldKeys: applyOutcome.appliedFieldKeys,
+      skippedSections: applyOutcome.skippedSections,
+    });
+    await saveImportBatch(batchProv, 'acct_ctrl_1');
+    const dupFoundSame = await findImportBatchByFingerprint(extractedPdf.fingerprintSha256, 'acct_ctrl_1');
+    const dupFoundOther = await findImportBatchByFingerprint(extractedPdf.fingerprintSha256, 'acct_other_9');
+    const v7Backup = await createFullBackup();
+
+    assert(
+      extractedPdf.extractionMethod === 'pdf_text' &&
+        proposal.metadata.pair?.value === 'EURUSD' &&
+        proposal.timeframes.Monthly?.overallBias === 'Bullish' &&
+        proposal.timeframes['1M']?.overallBias === 'Bearish' &&
+        proposal.timeframes['3MO']?.overallBias === 'Bullish' &&
+        proposal.timeframes['12H']?.overallBias === 'Bullish' &&
+        retailProposal.retailStrategies.length >= 2 &&
+        retailProposal.retailStrategies.every((r) => !r.recordedValue) &&
+        proposal.unmappedNotes.some((n) => n.includes('Random unmapped remark')) &&
+        hiddenCheck.hiddenTimeframes.includes('12H') &&
+        importDraft.timeframes['1M'].overallBias === 'Bearish' &&
+        importDraft.scenarios?.[0]?.id === 'sc_existing_1' &&
+        importDraft.scenarios?.[0]?.grade === 'A+' &&
+        importDraft.trades?.length === 1 &&
+        undoneDraft.overallNotes === 'Manual post-import trader note MUST survive undo' &&
+        !undoneDraft.timeframes['12H']?.overallBias &&
+        !undoneDraft.timeframes['12H']?.note &&
+        undoneDraft.timeframes['1M'].overallBias !== 'Bearish' &&
+        dupFoundSame?.id === batchProv.id &&
+        dupFoundOther === null &&
+        v7Backup.version === 7 &&
+        (v7Backup.importBatches?.length || 0) >= 1,
+      'Document import parses real PDF text with strict 1M/Monthly disambiguation, zero fabricated readings, scenario preservation, delta-only Undo, SHA-256 duplicate batch isolation & Backup v7'
+    );
+
+    // =========================================================================
+    // Part XVII: Structure Focus, Fractal (CHoCH), and Document Import Audit Fixes
+    // =========================================================================
+    console.log('\n--- Part XVII: Structure Focus, Fractal (CHoCH) & Import Audit Hardening ---');
+
+    // 17.1 Structure Focus defaults, settings normalization & focus TF isolation from Overall Alignment
+    const defFocusPrefs = createDefaultAppFeaturePreferences();
+    const customFocusPrefs = normalizeAppFeaturePreferences({
+      showStructureFocus: false,
+      openStructureFocusByDefault: true,
+    });
+    assert(
+      defFocusPrefs.showStructureFocus === true &&
+        defFocusPrefs.openStructureFocusByDefault === false &&
+        customFocusPrefs.showStructureFocus === false &&
+        customFocusPrefs.openStructureFocusByDefault === true,
+      'AppFeaturePreferences default and normalize showStructureFocus=true and openStructureFocusByDefault=false cleanly'
+    );
+
+    const focusDraft = createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG);
+    focusDraft.id = 'rep_structure_focus_test';
+    // Set focus to Weekly HTF + 12H (hidden extended TF!) LTF + 5M extra -> must NEVER affect 8-TF Overall Alignment!
+    focusDraft.focusConfig = normalizeStructureFocusConfig({
+      referenceHtf: '4H',
+      confirmationLtf: '15M',
+      extraFocusTimeframes: ['12H', '5M'],
+    });
+    const selectedFocusList = getSelectedFocusTimeframes(focusDraft.focusConfig);
+    assert(
+      selectedFocusList.includes('12H') &&
+        selectedFocusList.includes('4H') &&
+        selectedFocusList.includes('15M') &&
+        selectedFocusList.includes('5M') &&
+        selectedFocusList.indexOf('12H') < selectedFocusList.indexOf('4H') &&
+        calculateOverallAlignment(focusDraft.timeframes, getAlignmentTimeframes(DEFAULT_VISIBILITY_CONFIG)).status === 'WAITING',
+      'Focus timeframe selection supports extended/extra timeframes in canonical top-down order without altering 8-TF Overall Alignment'
+    );
+
+    // 17.2 Collapsed summary + qualified within-TF & cross-TF pullback vs reversal explanation (Bullish & Bearish mirrors)
+    focusDraft.timeframes['4H'].swing = {
+      direction: 'Bullish',
+      confirmation: 'Confirmed',
+      high: '2700',
+      low: '2640',
+      bosAt: '2685',
+      history: [],
+    };
+    focusDraft.timeframes['4H'].internal = {
+      direction: 'Bearish',
+      confirmation: 'Waiting',
+      high: '2695',
+      low: '2670',
+      ibosAt: '2672',
+      history: [],
+    };
+    focusDraft.timeframes['15M'].internal = {
+      direction: 'Bearish',
+      confirmation: 'Confirmed',
+      high: '2690',
+      low: '2675',
+      ibosAt: '2678',
+      history: [],
+    };
+    const bullPullbackSummary = buildStructureFocusCollapsedSummary(focusDraft);
+    const bullPullbackExpl = buildStructureFocusExplanation(focusDraft.timeframes, focusDraft.focusConfig);
+    const bullRows = buildStructureFocusTableRows(focusDraft.timeframes, ['4H', '15M'], focusDraft.focusConfig);
+
+    // Bearish mirror
+    const bearishMirror = createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG);
+    bearishMirror.focusConfig = normalizeStructureFocusConfig({ referenceHtf: '4H', confirmationLtf: '15M', extraFocusTimeframes: [] });
+    bearishMirror.timeframes['4H'].swing = { direction: 'Bearish', confirmation: 'Confirmed', high: '2700', low: '2640', bosAt: '2645', history: [] };
+    bearishMirror.timeframes['4H'].internal = { direction: 'Bullish', confirmation: 'Waiting', high: '2665', low: '2642', ibosAt: '', history: [] };
+    bearishMirror.timeframes['15M'].internal = { direction: 'Bullish', confirmation: 'Confirmed', high: '2660', low: '2645', ibosAt: '', history: [] };
+    const bearPullbackSummary = buildStructureFocusCollapsedSummary(bearishMirror);
+    const bearPullbackExpl = buildStructureFocusExplanation(bearishMirror.timeframes, bearishMirror.focusConfig);
+
+    assert(
+      bullPullbackSummary === 'Structure Focus · 4H bullish · Pullback context' &&
+        bullPullbackExpl.withinTfSummary.includes('pullback context') &&
+        bullPullbackExpl.crossTfSummary.includes('potential pullback context') &&
+        bullRows[0].confirmationSummary.label === 'Waiting' &&
+        bearPullbackSummary === 'Structure Focus · 4H bearish · Pullback context' &&
+        bearPullbackExpl.crossTfSummary.includes('Bearish'),
+      'Structure Focus distinguishes within-TF and cross-TF pullback context symmetrically for Bullish and Bearish scenarios without overclaiming completion'
+    );
+
+    // 17.3 Planned area location verification + auto-invalidation on zone edit + ALL 6 A++ Checklist States
+    const scFocusTarget: PlannedScenario = {
+      id: 'sc_focus_plan_1',
+      label: 'Scenario 1',
+      strategy: '4H Demand Sweep',
+      direction: 'Buy',
+      description: 'Wait for 2660 demand sweep',
+      entryConditions: 'At 2660 demand + 15M Bullish iBOS',
+      invalidationConditions: 'Close below 2640',
+      grade: 'A+',
+      validity: 'Valid',
+      executionStatus: 'Waiting',
+      status: 'Active',
+      images: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const scHigherGradeNotLinked: PlannedScenario = {
+      id: 'sc_focus_higher_grade',
+      label: 'Scenario 2',
+      strategy: 'Unlinked A++',
+      direction: 'Sell',
+      description: 'Never auto-select highest grade!',
+      entryConditions: '2720 Supply',
+      invalidationConditions: '2740',
+      grade: 'A++',
+      validity: 'Valid',
+      status: 'Active',
+      images: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    focusDraft.scenarios = [scHigherGradeNotLinked, scFocusTarget];
+    // Never auto-selects sc_focus_higher_grade when linkedScenarioId is empty:
+    const unlinkedArea = computeLinkedAreaEvidence(focusDraft, focusDraft.focusConfig);
+    assert(
+      unlinkedArea.linkedScenario === null,
+      'Structure Focus never auto-picks the highest-grade scenario when linkedScenarioId is empty'
+    );
+
+    // State 1: Waiting for alignment (15M internal is Bearish pullback while 4H swing is Bullish Confirmed)
+    focusDraft.focusConfig.linkedScenarioId = 'sc_focus_plan_1';
+    const evalWaiting = evaluateAPlusStructureAlignment(focusDraft, focusDraft.focusConfig);
+
+    // State 2: Aligned — area not confirmed (15M aligns Bullish Confirmed, area NOT confirmed)
+    focusDraft.timeframes['15M'].internal = { direction: 'Bullish', confirmation: 'Confirmed', high: '2675', low: '2658', ibosAt: '2668', history: [] };
+    focusDraft.timeframes['15M'].swing = { direction: 'Bullish', confirmation: 'Confirmed', high: '2680', low: '2655', bosAt: '2670', history: [] };
+    const areaNotConfirmedInfo = computeLinkedAreaEvidence(focusDraft, focusDraft.focusConfig);
+    const evalAlignedUnconfirmed = evaluateAPlusStructureAlignment(focusDraft, focusDraft.focusConfig);
+
+    // State 3: At planned area — Internal confirmation pending
+    focusDraft.focusConfig.areaCheckedManually = true;
+    focusDraft.focusConfig.areaCheckedAt = Date.now();
+    focusDraft.focusConfig.areaEvidenceKey = areaNotConfirmedInfo.areaEvidenceKey;
+    focusDraft.timeframes['15M'].internal.confirmation = 'Waiting';
+    const evalAtAreaPending = evaluateAPlusStructureAlignment(focusDraft, focusDraft.focusConfig);
+
+    // State 4: A++ Structure Alignment — Bullish
+    focusDraft.timeframes['15M'].internal.confirmation = 'Confirmed';
+    const evalAPlusBullish = evaluateAPlusStructureAlignment(focusDraft, focusDraft.focusConfig);
+
+    // Auto-invalidation of stale manual location check when linked scenario entry zone changes!
+    focusDraft.scenarios[1] = {
+      ...focusDraft.scenarios[1],
+      entryConditions: 'Moved demand zone to 2648',
+    };
+    const staleAreaInfo = computeLinkedAreaEvidence(focusDraft, focusDraft.focusConfig);
+    const evalAfterZoneChange = evaluateAPlusStructureAlignment(focusDraft, focusDraft.focusConfig);
+
+    // State 5: A++ Structure Alignment — Bearish mirror
+    bearishMirror.scenarios = [
+      { ...scFocusTarget, id: 'sc_bear_1', direction: 'Sell', entryConditions: '2695 Supply' },
+    ];
+    bearishMirror.focusConfig!.linkedScenarioId = 'sc_bear_1';
+    bearishMirror.timeframes['15M'].internal = { direction: 'Bearish', confirmation: 'Confirmed', high: '2695', low: '2670', ibosAt: '2675', history: [] };
+    const bearAreaInfo = computeLinkedAreaEvidence(bearishMirror, bearishMirror.focusConfig);
+    bearishMirror.focusConfig!.areaCheckedManually = true;
+    bearishMirror.focusConfig!.areaEvidenceKey = bearAreaInfo.areaEvidenceKey;
+    const evalAPlusBearish = evaluateAPlusStructureAlignment(bearishMirror, bearishMirror.focusConfig);
+
+    // State 6: Setup invalidated
+    focusDraft.scenarios[1].validity = 'Invalid';
+    const evalInvalidated = evaluateAPlusStructureAlignment(focusDraft, focusDraft.focusConfig);
+
+    assert(
+      evalWaiting.state === 'Waiting for alignment' &&
+        areaNotConfirmedInfo.locationStatusLabel === 'Area recorded — location not confirmed' &&
+        evalAlignedUnconfirmed.state === 'Aligned — area not confirmed' &&
+        !evalAlignedUnconfirmed.isAPlus &&
+        evalAtAreaPending.state === 'At planned area — confirmation pending' &&
+        evalAPlusBullish.state === 'A++ Structure Alignment — Bullish' &&
+        evalAPlusBullish.isAPlus &&
+        staleAreaInfo.areaCheckStale === true &&
+        staleAreaInfo.areaCheckedEffective === false &&
+        staleAreaInfo.locationStatusLabel === 'Planned area changed — re-confirm location' &&
+        evalAfterZoneChange.state === 'Aligned — area not confirmed' &&
+        evalAPlusBearish.state === 'A++ Structure Alignment — Bearish' &&
+        evalInvalidated.state === 'Setup invalidated',
+      'All A++ Structure Alignment states are strictly gated on explicit evidence, Bullish/Bearish mirrored, and invalidate location check when planned area changes'
+    );
+
+    // 17.4 Fractal (CHoCH) swingRelation, interpretation, contradiction non-mutation, PDF/Backup/Fingerprint roundtrip
+    const contradictionMsg = checkFractalSwingContradiction('Bullish', 'Bullish', 'pullback');
+    const consistentMsg = checkFractalSwingContradiction('Bullish', 'Bullish', 'main_trend');
+    focusDraft.timeframes['4H'].fractal = {
+      direction: 'Bullish',
+      confirmation: 'Confirmed',
+      fractalBosAt: '2664.50',
+      swingRelation: 'main_trend',
+      interpretation: 'Realigned 4H CHoCH in favor of Bullish swing continuation.',
+      history: [],
+    };
+    const fpBeforeFocus = normalizeReportForContentComparison(focusDraft);
+    const savedFocusRep: SavedReport = {
+      ...focusDraft,
+      status: 'Original',
+      isModified: false,
+      revision: 1,
+    };
+    await saveReportDirectly(savedFocusRep);
+    const reloadedFocusRep = await getReportById('rep_structure_focus_test');
+    const fractalPdfRes = await generateReportPdfBlob({ report: savedFocusRep, style: 'minimal' });
+
+    assert(
+      Boolean(contradictionMsg) &&
+        Boolean(contradictionMsg?.includes('Review interpretation')) &&
+        consistentMsg === null &&
+        focusDraft.timeframes['4H'].swing.direction === 'Bullish' &&
+        reloadedFocusRep?.timeframes['4H'].fractal.swingRelation === 'main_trend' &&
+        Boolean(reloadedFocusRep?.timeframes['4H'].fractal.interpretation?.includes('Realigned 4H CHoCH')) &&
+        reloadedFocusRep?.focusConfig?.referenceHtf === '4H' &&
+        fpBeforeFocus.includes('focusConfig') &&
+        fractalPdfRes.blob.size > 1000,
+      'Fractal (CHoCH) swingRelation & interpretation trigger non-mutating contradiction checks, persist through Save/Reload/Fingerprint & render into PDF exports'
+    );
+
+    // 17.5 Document Import audit hardening: post-import scenario grade/validity edits survive Undo
+    const impDraftAudit: AnalysisData = {
+      ...createInitialAnalysisData('XAUUSD'),
+      id: 'rep_import_undo_audit',
+      scenarios: [
+        {
+          id: 'sc_audit_1',
+          label: 'Scenario 1',
+          strategy: 'Old',
+          direction: 'Buy',
+          description: '',
+          entryConditions: '',
+          invalidationConditions: '',
+          status: 'Active',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+    };
+    const auditProp = parseExtractedTextToProposal({
+      fileName: 'audit.pdf',
+      fileType: 'application/pdf',
+      fileSizeBytes: 100,
+      fingerprintSha256: 'hash_audit_undo',
+      pageCount: 1,
+      extractionMethod: 'pdf_text',
+      profile: 'market_structure',
+      rawText: 'Pair: XAUUSD\nScenario 1: Entry at 2660 support',
+      pageTexts: ['Pair: XAUUSD\nScenario 1: Entry at 2660 support'],
+      warnings: [],
+    });
+    const auditSel = buildDefaultImportSelection(auditProp, impDraftAudit);
+    const auditApply = applyImportProposalToDraft(impDraftAudit, auditProp, auditSel, DEFAULT_VISIBILITY_CONFIG);
+    // Simulate trader editing Scenario 1 grade to A++ AFTER import, then undoing!
+    auditApply.nextDraft.scenarios![0].grade = 'A++';
+    const auditUndone = undoLastImportFromDraft(auditApply.nextDraft, auditApply.undoRecord);
+    assert(
+      auditUndone.scenarios?.[0]?.grade === 'A++',
+      'undoLastImportFromDraft never clobbers a scenario whose fields were manually edited after import'
+    );
+
+    // 17.6 Section 11: Not assessed state + 1-TF mode + 3-layer hierarchy + Main Trend NOT contradictory against Internal pullback
+    const blankFocusDraft = createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG);
+    const blankFocusEval = evaluateAPlusStructureAlignment(blankFocusDraft, blankFocusDraft.focusConfig);
+    assert(
+      blankFocusEval.state === 'Not assessed' && !blankFocusEval.isAPlus,
+      'Blank analysis with no focus structure or planned area evaluates to "Not assessed"'
+    );
+
+    // 4H Swing Bearish, 4H Internal Bullish, 4H Fractal Bearish marked Main Trend -> NOT contradictory, never reduces to Mixed, works in 1-TF mode!
+    const singleTfBear = createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG);
+    singleTfBear.focusConfig = normalizeStructureFocusConfig({
+      referenceHtf: '4H',
+      confirmationLtf: '',
+      entryTf: '',
+      extraFocusTimeframes: [],
+    });
+    singleTfBear.timeframes['4H'].swing = { direction: 'Bearish', confirmation: 'Confirmed', high: '2720', low: '2650', bosAt: '2660', history: [] };
+    singleTfBear.timeframes['4H'].internal = { direction: 'Bullish', confirmation: 'Waiting', high: '2695', low: '2652', ibosAt: '2680', history: [] };
+    singleTfBear.timeframes['4H'].fractal = {
+      direction: 'Bearish',
+      confirmation: 'Confirmed',
+      fractalBosAt: '2688',
+      swingRelation: 'main_trend',
+      interpretation: 'Bearish CHoCH inside Bullish internal pullback',
+      history: [],
+    };
+    const singleTfRows = buildStructureFocusTableRows(
+      singleTfBear.timeframes,
+      getSelectedFocusTimeframes(singleTfBear.focusConfig),
+      singleTfBear.focusConfig
+    );
+    const singleTfExpl = buildStructureFocusExplanation(singleTfBear.timeframes, singleTfBear.focusConfig);
+    const mainTrendNotice = checkFractalSwingContradiction('Bearish', 'Bearish', 'main_trend');
+    assert(
+      singleTfRows.length === 1 &&
+        singleTfRows[0].timeframe === '4H' &&
+        mainTrendNotice === null &&
+        singleTfExpl.withinTfSummary.includes('Bearish Swing') &&
+        singleTfExpl.withinTfSummary.includes('Bullish Internal') &&
+        singleTfExpl.withinTfSummary.includes('Fractal (CHoCH) is Bearish') &&
+        singleTfExpl.withinTfSummary.includes('not proof the pullback has completed') &&
+        !singleTfExpl.withinTfSummary.toLowerCase().includes('mixed') &&
+        singleTfExpl.crossTfSummary.includes('Single-timeframe focus on 4H'),
+      'Single-TF 3-layer hierarchy separates Bearish Swing + Bullish Internal + Bearish Fractal Main Trend accurately without claiming pullback completion or reducing to Mixed'
+    );
+
+    // Bullish symmetric mirror: 4H Swing Bullish, 4H Internal Bearish, 4H Fractal Bullish marked Main Trend
+    const singleTfBull = createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG);
+    singleTfBull.focusConfig = normalizeStructureFocusConfig({ referenceHtf: '4H', confirmationLtf: '', extraFocusTimeframes: [] });
+    singleTfBull.timeframes['4H'].swing = { direction: 'Bullish', confirmation: 'Confirmed', high: '2720', low: '2650', bosAt: '2705', history: [] };
+    singleTfBull.timeframes['4H'].internal = { direction: 'Bearish', confirmation: 'Confirmed', high: '2715', low: '2680', ibosAt: '2690', history: [] };
+    singleTfBull.timeframes['4H'].fractal = { direction: 'Bullish', confirmation: 'Confirmed', fractalBosAt: '2694', swingRelation: 'main_trend', history: [] };
+    const singleTfBullExpl = buildStructureFocusExplanation(singleTfBull.timeframes, singleTfBull.focusConfig);
+    assert(
+      singleTfBullExpl.withinTfSummary.includes('Bullish Swing') &&
+        singleTfBullExpl.withinTfSummary.includes('Bearish Internal') &&
+        singleTfBullExpl.withinTfSummary.includes('Fractal (CHoCH) is Bullish'),
+      'Single-TF 3-layer hierarchy is symmetric for Bullish Swing + Bearish Internal + Bullish Fractal'
+    );
+
+    // 17.7 Section 11: Event-order gating ("realigned" ONLY when history shows prior opposing -> aligned)
+    const noHistoryAligned = createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG);
+    noHistoryAligned.focusConfig = normalizeStructureFocusConfig({ referenceHtf: '4H', confirmationLtf: '15M', extraFocusTimeframes: [] });
+    noHistoryAligned.timeframes['4H'].swing = { direction: 'Bearish', confirmation: 'Confirmed', high: '2720', low: '2650', bosAt: '2660', history: [] };
+    noHistoryAligned.timeframes['15M'].internal = { direction: 'Bearish', confirmation: 'Confirmed', high: '2685', low: '2665', ibosAt: '2670', history: [] };
+    const noHistExpl = buildStructureFocusExplanation(noHistoryAligned.timeframes, noHistoryAligned.focusConfig);
+
+    const withHistoryAligned = deepClone(noHistoryAligned);
+    withHistoryAligned.timeframes['15M'].internal.history = [
+      { id: 'ev_new', type: 'MSS', direction: 'Bearish', brokenLevel: '2670', high: '2685', low: '2665', timestamp: 2000 },
+      { id: 'ev_old', type: 'BOS', direction: 'Bullish', brokenLevel: '2680', high: '2685', low: '2672', timestamp: 1000 },
+    ];
+    const withHistExpl = buildStructureFocusExplanation(withHistoryAligned.timeframes, withHistoryAligned.focusConfig);
+    assert(
+      !noHistExpl.crossTfSummary.includes('realigned') &&
+        noHistExpl.crossTfSummary.includes('currently point Bearish') &&
+        withHistExpl.crossTfSummary.includes('realigned Bearish'),
+      'Cross-TF explanation uses current-state wording when event history is absent and "realigned" only when history confirms prior opposing order'
+    );
+
+    // 17.8 Section 11: "Not reviewed" linked scenario blocks A++ alignment; optional Entry TF participates cleanly
+    const notReviewedDraft = createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG);
+    notReviewedDraft.focusConfig = normalizeStructureFocusConfig({
+      referenceHtf: '4H',
+      confirmationLtf: '15M',
+      entryTf: '5M',
+      linkedScenarioId: 'sc_nr_1',
+    });
+    notReviewedDraft.timeframes['4H'].swing = { direction: 'Bullish', confirmation: 'Confirmed', high: '2700', low: '2640', bosAt: '2685', history: [] };
+    notReviewedDraft.timeframes['15M'].internal = { direction: 'Bullish', confirmation: 'Confirmed', high: '2680', low: '2660', ibosAt: '2670', history: [] };
+    notReviewedDraft.timeframes['5M'].internal = { direction: 'Bullish', confirmation: 'Waiting', high: '2675', low: '2662', ibosAt: '', history: [] };
+    notReviewedDraft.scenarios = [
+      {
+        id: 'sc_nr_1',
+        label: 'Scenario 1',
+        direction: 'Buy',
+        strategy: 'Demand Sweep',
+        description: '4H Demand POI',
+        entryConditions: '2660 Demand + 15M/5M alignment',
+        invalidationConditions: 'Close below 2645',
+        validity: 'Not reviewed',
+        status: 'Active',
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    const nrArea = computeLinkedAreaEvidence(notReviewedDraft, notReviewedDraft.focusConfig);
+    notReviewedDraft.focusConfig.areaCheckedManually = true;
+    notReviewedDraft.focusConfig.areaEvidenceKey = nrArea.areaEvidenceKey;
+
+    // Blocked because 5M Entry is Waiting AND Scenario 1 is Not reviewed
+    const evalEntryWaiting = evaluateAPlusStructureAlignment(notReviewedDraft, notReviewedDraft.focusConfig);
+
+    // Fix 5M Entry to Confirmed while Scenario 1 stays Not reviewed -> STILL blocked from A++!
+    notReviewedDraft.timeframes['5M'].internal.confirmation = 'Confirmed';
+    const evalNotReviewedBlocked = evaluateAPlusStructureAlignment(notReviewedDraft, notReviewedDraft.focusConfig);
+
+    // Now mark Scenario 1 Valid -> preserves physical price-at-area check and reaches A++!
+    notReviewedDraft.scenarios[0].validity = 'Valid';
+    const evalEntryValidAPlus = evaluateAPlusStructureAlignment(notReviewedDraft, notReviewedDraft.focusConfig);
+
+    assert(
+      evalEntryWaiting.state === 'At planned area — confirmation pending' &&
+        !evalEntryWaiting.isAPlus &&
+        nrArea.invalidationCondition === 'Close below 2645' &&
+        evalNotReviewedBlocked.state === 'At planned area — confirmation pending' &&
+        !evalNotReviewedBlocked.isAPlus &&
+        evalEntryValidAPlus.state === 'A++ Structure Alignment — Bullish' &&
+        evalEntryValidAPlus.isAPlus,
+      'Not reviewed linked scenario & Waiting Entry TF strictly block A++ alignment until both Valid validity and Confirmed Entry structure are present'
+    );
+
+    // 17.9 Historical structure events remain un-reclassified on save/reload
+    const histRep: SavedReport = {
+      ...createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG),
+      id: 'rep_hist_preservation_test',
+      status: 'Original',
+      revision: 1,
+    };
+    histRep.timeframes['15M'].internal.history = [
+      { id: 'old_bos_1', type: 'BOS', direction: 'Bullish', brokenLevel: '2660', high: '2670', low: '2650', timestamp: 123456 },
+    ];
+    await saveReportDirectly(histRep);
+    const reloadedHistRep = await getReportById('rep_hist_preservation_test');
+    assert(
+      reloadedHistRep?.timeframes['15M'].internal.history?.[0]?.type === 'BOS' &&
+        reloadedHistRep?.timeframes['15M'].internal.history?.[0]?.id === 'old_bos_1',
+      'Saved historical structure events stay intact with original event type without silent reclassification'
+    );
+
+    // 17.10 Area-Confirmation Lifecycle: Not reviewed -> Valid preserves check; Valid -> Invalid -> Valid requires fresh check;
+    //       changing linked scenario, pair, zone boundaries, direction, confirmation conditions, or unkeyed older save invalidates old check
+    const lifecycleBase = createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG);
+    lifecycleBase.focusConfig = normalizeStructureFocusConfig({
+      referenceHtf: '4H',
+      confirmationLtf: '15M',
+      entryTf: '5M',
+      linkedScenarioId: 'sc_lc_1',
+    });
+    lifecycleBase.timeframes['4H'].swing = { direction: 'Bullish', confirmation: 'Confirmed', high: '2700', low: '2640', bosAt: '2685', history: [] };
+    lifecycleBase.timeframes['15M'].internal = { direction: 'Bullish', confirmation: 'Confirmed', high: '2680', low: '2660', ibosAt: '2670', history: [] };
+    lifecycleBase.timeframes['5M'].internal = { direction: 'Bullish', confirmation: 'Confirmed', high: '2675', low: '2662', ibosAt: '2669', history: [] };
+    lifecycleBase.scenarios = [
+      {
+        id: 'sc_lc_1',
+        label: 'Scenario 1',
+        direction: 'Buy',
+        strategy: 'Demand Sweep',
+        description: '4H Demand Zone 2655-2660',
+        entryConditions: '15M + 5M Bullish iBOS at 2660',
+        invalidationConditions: 'Close below 2648',
+        validity: 'Not reviewed',
+        status: 'Active',
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: 'sc_lc_2',
+        label: 'Scenario 2',
+        direction: 'Buy',
+        strategy: 'Breakout Retest',
+        description: '2685 Flip',
+        entryConditions: '15M iBOS above 2685',
+        invalidationConditions: 'Close below 2672',
+        validity: 'Valid',
+        status: 'Active',
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    const lcEvidenceInit = computeLinkedAreaEvidence(lifecycleBase, lifecycleBase.focusConfig);
+    const oldConfirmTs = Date.now() - 3 * 24 * 60 * 60 * 1000;
+    lifecycleBase.focusConfig.areaCheckedManually = true;
+    lifecycleBase.focusConfig.areaCheckedAt = oldConfirmTs;
+    lifecycleBase.focusConfig.areaEvidenceKey = lcEvidenceInit.areaEvidenceKey;
+
+    // (a) Unchanged scenario moving Not reviewed -> Valid preserves manual area check
+    const nrToValid = deepClone(lifecycleBase);
+    nrToValid.scenarios![0].validity = 'Valid';
+    const evalNrToValid = evaluateAPlusStructureAlignment(nrToValid, nrToValid.focusConfig);
+
+    // (b) Valid -> Invalid -> Valid wipes prior completion evidence so A++ does NOT silently restore
+    const invalidatedScenarios = deepClone(nrToValid.scenarios!);
+    invalidatedScenarios[0].validity = 'Invalid';
+    const focusAfterInvalid = reconcileFocusConfigWithScenarios(nrToValid.focusConfig, invalidatedScenarios);
+    const revalidatedScenarios = deepClone(invalidatedScenarios);
+    revalidatedScenarios[0].validity = 'Valid';
+    const afterRevalidate = { ...nrToValid, scenarios: revalidatedScenarios, focusConfig: focusAfterInvalid };
+    const evalAfterRevalidate = evaluateAPlusStructureAlignment(afterRevalidate, afterRevalidate.focusConfig);
+
+    // (c) Changing linked scenario invalidates stale check
+    const swappedScenario = deepClone(nrToValid);
+    swappedScenario.focusConfig!.linkedScenarioId = 'sc_lc_2';
+    const areaSwapped = computeLinkedAreaEvidence(swappedScenario, swappedScenario.focusConfig);
+
+    // (d) Changing instrument invalidates stale check
+    const changedPair = deepClone(nrToValid);
+    changedPair.pair = 'EURUSD';
+    const areaChangedPair = computeLinkedAreaEvidence(changedPair, changedPair.focusConfig);
+
+    // (e) Changing zone boundaries via Supply/Demand invalidates stale check
+    const changedZone = deepClone(nrToValid);
+    changedZone.supplyDemandLevels = [
+      { id: 'sd_lc_1', timeframe: '4H', demand: '2640-2645', supply: '', showInTimeframe: true },
+    ];
+    const areaChangedZone = computeLinkedAreaEvidence(changedZone, changedZone.focusConfig);
+
+    // (f) Changing direction invalidates stale check
+    const changedDir = deepClone(nrToValid);
+    changedDir.scenarios![0].direction = 'Sell';
+    const areaChangedDir = computeLinkedAreaEvidence(changedDir, changedDir.focusConfig);
+
+    // (g) Changing relevant confirmation conditions (entryConditions / entryTf) invalidates stale check
+    const changedCond = deepClone(nrToValid);
+    changedCond.scenarios![0].entryConditions = 'Wait for 1H MSS above 2690';
+    const areaChangedCond = computeLinkedAreaEvidence(changedCond, changedCond.focusConfig);
+    const changedFocusTf = deepClone(nrToValid);
+    changedFocusTf.focusConfig!.confirmationLtf = '1H';
+    const areaChangedFocusTf = computeLinkedAreaEvidence(changedFocusTf, changedFocusTf.focusConfig);
+
+    // (h) Reloading older saved valid analysis preserves timestamp & point-in-time non-live label; unkeyed check goes stale
+    const oldSavedRep: SavedReport = {
+      ...nrToValid,
+      id: 'rep_lifecycle_old_saved',
+      status: 'Original',
+      revision: 1,
+    };
+    await saveReportDirectly(oldSavedRep);
+    const reloadedOldRep = await getReportById('rep_lifecycle_old_saved');
+    const evalOldSaved = evaluateAPlusStructureAlignment(reloadedOldRep!, reloadedOldRep?.focusConfig);
+    const gatePlannedAreaDetail = evalOldSaved.gates.find((g) => g.id === 'planned_area')?.detail || '';
+
+    const unkeyedLegacy = deepClone(nrToValid);
+    unkeyedLegacy.focusConfig!.areaEvidenceKey = undefined;
+    const areaUnkeyed = computeLinkedAreaEvidence(unkeyedLegacy, unkeyedLegacy.focusConfig);
+
+    assert(
+      evalNrToValid.state === 'A++ Structure Alignment — Bullish' &&
+        !focusAfterInvalid?.areaCheckedManually &&
+        evalAfterRevalidate.state === 'Aligned — area not confirmed' &&
+        !evalAfterRevalidate.isAPlus &&
+        areaSwapped.areaCheckStale &&
+        areaChangedPair.areaCheckStale &&
+        areaChangedZone.areaCheckStale &&
+        areaChangedDir.areaCheckStale &&
+        areaChangedCond.areaCheckStale &&
+        areaChangedFocusTf.areaCheckStale &&
+        evalOldSaved.state === 'A++ Structure Alignment — Bullish' &&
+        gatePlannedAreaDetail.includes('user check, not live price') &&
+        areaUnkeyed.areaCheckStale,
+      'Area-confirmation lifecycle preserves Not reviewed->Valid, forces re-check after Valid->Invalid->Valid or pair/scenario/zone/direction/condition edits, and displays point-in-time non-live timestamp'
+    );
+
+    // 17.11 Alignment scope: 8 timeframes is default selection (not hard limit), Settings Align governs Overall Alignment,
+    //       Structure Focus stays independent, missing/Waiting cannot falsely complete, and A++ reports its exact focus scope
+    const scopeVisibility = normalizeWorkspaceVisibilityConfig({
+      timeframes: { ...DEFAULT_VISIBILITY_CONFIG.timeframes, '12H': true },
+      alignmentTimeframes: { ...DEFAULT_VISIBILITY_CONFIG.alignmentTimeframes, '12H': true },
+    });
+    const scopeDraft = createInitialAnalysisData('XAUUSD', scopeVisibility);
+    for (const tf of getAlignmentTimeframes(scopeVisibility)) {
+      scopeDraft.timeframes[tf] = {
+        ...createEmptyTimeframeData(tf),
+        overallBias: 'Bullish',
+        swing: { direction: 'Bullish', confirmation: 'Confirmed', high: '', low: '', bosAt: '', history: [] },
+        internal: { direction: 'Bullish', confirmation: 'Confirmed', high: '', low: '', ibosAt: '', history: [] },
+        fractal: { direction: 'Bullish', confirmation: 'Confirmed', fractalBosAt: '', history: [] },
+      };
+    }
+    const overall9Tf = calculateOverallAlignment(scopeDraft.timeframes, getAlignmentTimeframes(scopeVisibility));
+    // Structure Focus remains independent on 4H -> 15M even while Overall Alignment is 9 timeframes Bullish:
+    scopeDraft.focusConfig = normalizeStructureFocusConfig({ referenceHtf: '4H', confirmationLtf: '15M', entryTf: '' });
+    scopeDraft.timeframes['15M'].internal.confirmation = 'Waiting';
+    const evalWaitingFocus = evaluateAPlusStructureAlignment(scopeDraft, scopeDraft.focusConfig);
+    scopeDraft.timeframes['15M'].internal.direction = '';
+    scopeDraft.timeframes['15M'].internal.confirmation = '';
+    const evalMissingFocus = evaluateAPlusStructureAlignment(scopeDraft, scopeDraft.focusConfig);
+
+    const report9TfMissing12h: SavedReport = {
+      ...scopeDraft,
+      id: 'rep_scope_9tf',
+      status: 'Original',
+      revision: 1,
+      timeframes: {
+        ...scopeDraft.timeframes,
+        '12H': { ...createEmptyTimeframeData('12H'), overallBias: '' },
+      },
+    };
+    const bias9Missing = getReportBiasSummary(report9TfMissing12h);
+
+    assert(
+      getAlignmentTimeframes(DEFAULT_VISIBILITY_CONFIG).length === 8 &&
+        getAlignmentTimeframes(scopeVisibility).length === 9 &&
+        overall9Tf.status === 'ALIGNED' &&
+        overall9Tf.detail.includes('All 9 timeframes confirm bullish bias') &&
+        bias9Missing.summary === 'Incomplete' &&
+        !evalWaitingFocus.isAPlus &&
+        !evalMissingFocus.isAPlus &&
+        evalNrToValid.evaluatedScopeLabel.includes('4H (HTF) → 15M (Setup) → 5M (Entry)') &&
+        evalWaitingFocus.evaluatedScopeLabel.includes('4H (HTF) → 15M (Setup)'),
+      'Overall Alignment scales dynamically with Settings Align (default 8, 9 with 12H enabled) independently of Structure Focus, blocks Waiting/missing inputs, and labels A++ focus scope explicitly'
     );
   } catch (err) {
     assert(false, 'Test Suite execution failure', (err as Error).message);

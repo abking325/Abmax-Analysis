@@ -28,11 +28,25 @@ import {
   Plus,
   Trash2,
   ShieldAlert,
+  Layout,
+  Bell,
+  Clock,
+  Globe,
+  Compass,
+  Sparkles,
+  BookMarked,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useOptionalMonitoring } from '../context/MonitoringContext';
 import { BackupModal } from './BackupModal';
 import { AccountResetModal } from './AccountResetModal';
+import { StrategiesSection } from './StrategiesSection';
 import {
+  ALL_TIMEFRAME_ORDER,
+  AppFeaturePreferences,
+  createDefaultAlignmentTimeframesMap,
+  createDefaultAppFeaturePreferences,
+  createDefaultDailyDisciplineGoalsConfig,
   createDefaultPerTimeframeFields,
   DEFAULT_DEEP_FIELDS_VISIBILITY,
   DEFAULT_INSTRUMENTS_CONFIG,
@@ -41,9 +55,14 @@ import {
   DEFAULT_REPORT_PRESENTATION,
   DEFAULT_REPORT_VISIBILITY,
   DEFAULT_VISIBILITY_CONFIG,
+  EXTENDED_TIMEFRAME_ORDER,
+  getResolvedDefaultTimezone,
+  getTimeframeDisplayLabel,
+  getTimeframeLongLabel,
   InstrumentCategory,
   InstrumentsConfig,
   JournalVisibilityConfig,
+  LiveDisplayView,
   normalizeInstrumentsConfig,
   normalizeJournalVisibilityConfig,
   normalizePerformanceVisibilityConfig,
@@ -52,6 +71,10 @@ import {
   PerformanceVisibilityConfig,
   ReportPresentationConfig,
   ReportVisibilityConfig,
+  ReportsDisplayView,
+  ScenarioDisplayView,
+  ScenarioSortMode,
+  TIMEFRAME_ORDER,
   TimeframeDeepFieldsVisibility,
   TimeframeId,
   validateInstrumentSymbol,
@@ -64,6 +87,8 @@ import {
   saveUserPerformanceVisibilityConfig,
 } from '../services/db';
 import { uploadPreferencesToCloud } from '../services/cloudSync';
+import { checkAndPrepareLiveDailyRollover } from '../services/monitoringService';
+import { formatDateInTimezone } from '../utils/analysisUtils';
 import { registerBackHandler } from '../utils/backNavigation';
 
 interface SettingsModalProps {
@@ -87,7 +112,38 @@ interface SettingsModalProps {
   instrumentsConfig?: InstrumentsConfig;
   onChangeInstrumentsConfig?: (config: InstrumentsConfig) => void;
   onAccountDataReset?: () => Promise<void> | void;
-  initialTab?: 'general' | 'admin' | 'journal_visibility' | 'performance_visibility' | 'instruments';
+  isElevated?: boolean;
+  initialTab?:
+    | 'general'
+    | 'display_workflow'
+    | 'strategies'
+    | 'admin'
+    | 'journal_visibility'
+    | 'performance_visibility'
+    | 'instruments';
+}
+
+const COMMON_TIMEZONES = [
+  'UTC',
+  'America/New_York',
+  'America/Chicago',
+  'America/Los_Angeles',
+  'Europe/London',
+  'Europe/Berlin',
+  'Asia/Dubai',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Australia/Sydney',
+];
+
+function isValidIanaTimezone(tz: string): boolean {
+  if (!tz || !tz.trim()) return false;
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz.trim() });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -111,16 +167,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   instrumentsConfig = DEFAULT_INSTRUMENTS_CONFIG,
   onChangeInstrumentsConfig,
   onAccountDataReset,
+  isElevated = false,
   initialTab,
 }) => {
   const { user, signOut } = useAuth();
-  const [activeTab, setActiveTab] = useState<'general' | 'admin' | 'journal_visibility' | 'performance_visibility' | 'instruments'>(initialTab || 'general');
+  const monitoring = useOptionalMonitoring();
+  const featurePrefs: AppFeaturePreferences =
+    monitoring?.featurePreferences || createDefaultAppFeaturePreferences();
+  const [activeTab, setActiveTab] = useState<
+    | 'general'
+    | 'display_workflow'
+    | 'strategies'
+    | 'admin'
+    | 'journal_visibility'
+    | 'performance_visibility'
+    | 'instruments'
+  >(initialTab || 'general');
+  const [pendingTimezone, setPendingTimezone] = useState<string>(featurePrefs.timezone);
+  const [customTimezoneInput, setCustomTimezoneInput] = useState<string>('');
+  const [timezoneError, setTimezoneError] = useState<string | null>(null);
+  const [timezoneNotice, setTimezoneNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialTab) {
       setActiveTab(initialTab);
     }
   }, [initialTab, isOpen]);
+
+  useEffect(() => {
+    if (isOpen) {
+      setPendingTimezone(featurePrefs.timezone);
+      setCustomTimezoneInput('');
+      setTimezoneError(null);
+      setTimezoneNotice(null);
+    }
+  }, [isOpen, featurePrefs.timezone]);
   const [adminSubTab, setAdminSubTab] = useState<'editor_visibility' | 'report_presentation'>('editor_visibility');
   const [presentationConfig, setPresentationConfig] = useState<ReportPresentationConfig>(DEFAULT_REPORT_PRESENTATION);
   const [appliedNotice, setAppliedNotice] = useState(false);
@@ -226,6 +307,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       timeframes: {
         ...visibilityConfig.timeframes,
         [tf]: nextVal,
+      },
+    });
+  };
+
+  const toggleAlignmentTimeframe = (tf: TimeframeId) => {
+    const currentMap =
+      visibilityConfig.alignmentTimeframes || createDefaultAlignmentTimeframesMap();
+    const isCurrentlyIncluded = currentMap[tf] === true;
+    onChangeVisibilityConfig({
+      ...visibilityConfig,
+      alignmentTimeframes: {
+        ...currentMap,
+        [tf]: !isCurrentlyIncluded,
       },
     });
   };
@@ -377,6 +471,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleShowAllReportVisibility = async () => {
+    const allTimeframesMap = ALL_TIMEFRAME_ORDER.reduce((acc, tf) => {
+      acc[tf] = true;
+      return acc;
+    }, {} as Record<TimeframeId, boolean>);
     const allVisible = normalizeReportVisibilityConfig({
       general: {
         metadataAndTimestamps: true,
@@ -384,19 +482,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         majorLiquidityChecklist: true,
         majorLiquidityWatchlist: true,
       },
-      timeframes: {
-        Monthly: true,
-        Weekly: true,
-        Daily: true,
-        '4H': true,
-        '1H': true,
-        '15M': true,
-        '5M': true,
-        '1M': true,
-      },
+      timeframes: allTimeframesMap,
       notesAndLevels: {
         openingCandleLevels: true,
         generalSupplyDemand: true,
+        retailStrategy: true,
         overallNotes: true,
         matchingValues: true,
       },
@@ -419,16 +509,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const timeframesList: { id: TimeframeId; label: string }[] = [
-    { id: 'Monthly', label: 'Monthly' },
-    { id: 'Weekly', label: 'Weekly' },
-    { id: 'Daily', label: 'Daily' },
-    { id: '4H', label: '4H' },
-    { id: '1H', label: '1H' },
-    { id: '15M', label: '15M' },
-    { id: '5M', label: '5M' },
-    { id: '1M', label: '1M' },
-  ];
+  const timeframesList: { id: TimeframeId; label: string }[] = ALL_TIMEFRAME_ORDER.map((tf) => ({
+    id: tf,
+    label: getTimeframeDisplayLabel(tf),
+  }));
 
   const DEEP_ANALYSIS_FIELDS: { key: keyof TimeframeDeepFieldsVisibility; label: string }[] = [
     { key: 'overallInterpretation', label: 'Overall interpretation' },
@@ -479,13 +563,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { key: 'majorLiquidityWatchlist', label: 'Major Liquidity Watchlist' },
     { key: 'supplyDemandManager', label: 'General Supply/Demand Manager' },
     { key: 'openingCandle', label: 'Opening Candle (OC)' },
+    { key: 'retailStrategy', label: 'Retail Strategy (Patterns & Indicators)' },
     { key: 'overallNotes', label: 'Overall Notes' },
     { key: 'plannedScenarios', label: 'Planned Scenarios' },
   ];
 
   /* ================= JOURNAL VISIBILITY HELPERS ================= */
   const JOURNAL_VISIBILITY_ITEMS: { key: keyof JournalVisibilityConfig; label: string; description: string }[] = [
-    { key: 'myJournal', label: 'My Journal / personal notes', description: 'Dedicated personal writing area for freeform thoughts, mindsets, and daily reflections' },
+    { key: 'myJournal', label: 'Personal notes in Journal', description: 'Show Quick Personal Note composer and Personal Note entries in the unified Journal list' },
     { key: 'summaryCards', label: 'Summary cards', description: 'Quick metric cards and stats overview at the top of the trading journal' },
     { key: 'dailyPreparation', label: 'Daily preparation', description: 'Pre-market intention, prioritized trading rules, and session preparation plan' },
     { key: 'preTradeChecklist', label: 'Pre-trade checklist', description: 'Confirmation rules checklist, setup tag, and planned risk metrics' },
@@ -547,6 +632,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   /* ================= PERFORMANCE VISIBILITY HELPERS ================= */
   const PERFORMANCE_VISIBILITY_ITEMS: { key: keyof PerformanceVisibilityConfig; label: string; description: string }[] = [
+    { key: 'dailyDiscipline', label: 'Daily Discipline', description: 'Daily process consistency card tracking saved analyses, closing assessments, and weekly/monthly progress' },
     { key: 'totalsSummary', label: 'Analysis and trade totals', description: 'Top metric overview cards: Discipline Rate, Trades Recorded, Analyses Created, Win Rate' },
     { key: 'activeDays', label: 'Active-day statistics', description: 'Summary counters for distinct trading days and market analysis days' },
     { key: 'disciplineCompliance', label: 'Rule-compliance statistics', description: 'Visual breakdown of rules followed vs rules broken with compliance progress bar' },
@@ -578,6 +664,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleShowAllPerformanceVis = () => {
     if (!onChangePerformanceVisibilityConfig) return;
     const allVisible: PerformanceVisibilityConfig = {
+      dailyDiscipline: true,
       totalsSummary: true,
       activeDays: true,
       disciplineCompliance: true,
@@ -612,11 +699,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Settings"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 sm:p-4 backdrop-blur-xs"
+      className={`fixed inset-0 ${isElevated ? 'z-[70]' : 'z-50'} flex items-center justify-center bg-black/60 p-3 sm:p-4 backdrop-blur-xs`}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg bg-app-main border border-app rounded-lg shadow-xl overflow-hidden flex flex-col text-app-main animate-in fade-in zoom-in-95 duration-150 max-h-[90vh]"
+        className="w-full max-w-4xl bg-app-main border border-app rounded-lg shadow-xl overflow-hidden flex flex-col text-app-main animate-in fade-in zoom-in-95 duration-150 max-h-[90vh]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -635,7 +722,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {/* Tab Navigation: 1. General | 2. Workspace | 3. Journal Sections | 4. Performance Sections | 5. Instruments */}
+        {/* Tab Navigation: 1. General | 2. Display & Alerts | 3. Workspace | 4. Journal Sections | 5. Performance Sections | 6. Instruments */}
         <div className="flex border-b border-app bg-app-secondary/40 shrink-0 px-2 sm:px-4 overflow-x-auto no-scrollbar">
           <button
             type="button"
@@ -647,6 +734,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             }`}
           >
             General
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('display_workflow')}
+            className={`py-2 px-2.5 sm:px-3 text-xs font-semibold border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 shrink-0 whitespace-nowrap ${
+              activeTab === 'display_workflow'
+                ? 'border-emerald-600 text-emerald-theme'
+                : 'border-transparent text-app-secondary hover:text-app-main'
+            }`}
+          >
+            <Layout className="w-3.5 h-3.5" />
+            Display &amp; Alerts
+          </button>
+          <button
+            type="button"
+            data-testid="settings-tab-strategies"
+            onClick={() => setActiveTab('strategies')}
+            className={`py-2 px-2.5 sm:px-3 text-xs font-semibold border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 shrink-0 whitespace-nowrap ${
+              activeTab === 'strategies'
+                ? 'border-emerald-600 text-emerald-theme'
+                : 'border-transparent text-app-secondary hover:text-app-main'
+            }`}
+          >
+            <BookMarked className="w-3.5 h-3.5" />
+            Strategies
           </button>
           <button
             type="button"
@@ -792,9 +904,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* SECTION 2: APPEARANCE & THEME */}
               <section className="space-y-2.5">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-app-secondary flex items-center gap-1.5">
-                  <Monitor className="w-3.5 h-3.5 text-emerald-theme" />
-                  <span>Appearance &amp; Theme</span>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-app-secondary flex items-center gap-1.5">
+                    <Monitor className="w-3.5 h-3.5 text-emerald-theme" />
+                    <span>Appearance &amp; Theme</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-medium text-app-secondary">
+                      UI-only · Device + Cloud
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('display_workflow')}
+                      className="text-[10px] font-semibold text-emerald-theme hover:underline cursor-pointer"
+                    >
+                      Configure Workspace Views &rarr;
+                    </button>
+                  </div>
                 </div>
 
                 <div className="p-3.5 rounded-lg border border-app bg-app-secondary/40 space-y-3">
@@ -869,9 +995,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* SECTION 3: ANIMATION */}
               <section className="space-y-2.5">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-app-secondary flex items-center gap-1.5">
-                  <Play className="w-3.5 h-3.5 text-emerald-theme" />
-                  <span>Chart Animation</span>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-app-secondary flex items-center gap-1.5">
+                    <Play className="w-3.5 h-3.5 text-emerald-theme" />
+                    <span>Chart Animation</span>
+                  </div>
+                  <span className="text-[10px] font-medium text-app-secondary">
+                    UI-only · Local-only
+                  </span>
                 </div>
 
                 <div className="p-3.5 rounded-lg border border-app bg-app-secondary/40 flex items-center justify-between gap-3">
@@ -1022,6 +1153,702 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
 
 
+          {/* SECTION: DISPLAY VIEWS, ANALYSIS BEHAVIOR, NOTIFICATIONS & TIMEZONE */}
+          {activeTab === 'display_workflow' && (() => {
+            const systemTz = getResolvedDefaultTimezone();
+            const tzOptions = Array.from(
+              new Set([
+                systemTz,
+                featurePrefs.timezone,
+                pendingTimezone,
+                ...COMMON_TIMEZONES,
+              ].filter(Boolean))
+            );
+            const activeTodayKey = formatDateInTimezone(new Date(), featurePrefs.timezone);
+            const pendingValid = isValidIanaTimezone(pendingTimezone);
+            const proposedTodayKey = pendingValid
+              ? formatDateInTimezone(new Date(), pendingTimezone)
+              : activeTodayKey;
+            const rolloverPreview =
+              monitoring && pendingValid
+                ? checkAndPrepareLiveDailyRollover({
+                    workspace: monitoring.liveWorkspace,
+                    todayDateKey: proposedTodayKey,
+                    targetTimezone: pendingTimezone,
+                    existingArchives: monitoring.liveDailyArchives,
+                  })
+                : null;
+            const hasPendingTzChange =
+              pendingValid && pendingTimezone !== featurePrefs.timezone;
+
+            const handleApplyTimezone = async () => {
+              if (!monitoring || !pendingValid) return;
+              setTimezoneError(null);
+              await monitoring.updateFeaturePreferences({ timezone: pendingTimezone });
+              setTimezoneNotice(
+                `Timezone updated to ${pendingTimezone} (session date: ${proposedTodayKey}).`
+              );
+              setTimeout(() => setTimezoneNotice(null), 4000);
+            };
+
+            const handleApplyCustomTz = () => {
+              const trimmed = customTimezoneInput.trim();
+              if (!isValidIanaTimezone(trimmed)) {
+                setTimezoneError(
+                  `Invalid IANA timezone "${trimmed}". Use identifiers like Europe/London, America/New_York, Asia/Tokyo, or UTC.`
+                );
+                return;
+              }
+              setTimezoneError(null);
+              setPendingTimezone(trimmed);
+              setCustomTimezoneInput('');
+            };
+
+            return (
+              <div className="space-y-5">
+                <div className="p-3 rounded-lg bg-emerald-pale/60 border border-emerald-500/30 text-[11px] text-app-main leading-relaxed space-y-1">
+                  <div className="font-bold text-emerald-theme flex items-center justify-between gap-2 flex-wrap">
+                    <span>Organized Display, Alignment, Alerts &amp; Timezone Controls</span>
+                    <span className="text-[10px] font-medium text-app-secondary">
+                      {user ? 'Cloud-synced with account' : 'Saved on this device'}
+                    </span>
+                  </div>
+                  <p className="text-app-secondary">
+                    Visual views (<strong className="text-app-main">UI-only</strong>) change layout density and presentation without altering data. Workflow &amp; timezone controls (<strong className="text-app-main">Behavior</strong>) govern auto-bias confirmation, alerts, reminders, and daily Live rollovers.
+                  </p>
+                </div>
+
+                {/* GROUP 1: DISPLAY VIEWS */}
+                <section className="p-3.5 rounded-lg border border-app bg-app-secondary/40 space-y-3.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap border-b border-app/60 pb-2">
+                    <div>
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-app-main flex items-center gap-1.5">
+                        <Layout className="w-3.5 h-3.5 text-emerald-theme" />
+                        <span>Display Views</span>
+                      </div>
+                      <span className="text-[10px] text-app-secondary">
+                        UI-only · {user ? 'Cloud-synced' : 'Local'} · Defaults preserve Classic layouts
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        monitoring?.resetFeaturePreferenceGroup([
+                          'scenarioView',
+                          'scenarioSortMode',
+                          'liveView',
+                          'reportsView',
+                        ])
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-app-secondary hover:text-app-main bg-app-field border border-app rounded cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Restore Defaults</span>
+                    </button>
+                  </div>
+
+                  {/* Scenarios & Trades View */}
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-app-main">
+                      Scenarios &amp; Trade Interfaces
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {(
+                        [
+                          { id: 'classic', title: 'View 1 — Classic', desc: 'Original full structured layout' },
+                          { id: 'minimal', title: 'View 2 — Minimal', desc: 'Restrained compact cards & quick add' },
+                          { id: 'trading_desk', title: 'View 3 — Trading Desk', desc: 'Bold contrast & execution desk cards' },
+                        ] as Array<{ id: ScenarioDisplayView; title: string; desc: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => monitoring?.updateFeaturePreferences({ scenarioView: opt.id })}
+                          aria-pressed={featurePrefs.scenarioView === opt.id}
+                          className={`text-left p-2.5 rounded-md border transition-colors cursor-pointer ${
+                            featurePrefs.scenarioView === opt.id
+                              ? 'bg-emerald-pale border-emerald-500 text-app-main'
+                              : 'bg-app-main border-app text-app-secondary hover:text-app-main'
+                          }`}
+                        >
+                          <div className="text-xs font-bold text-app-main">{opt.title}</div>
+                          <div className="text-[10px] text-app-secondary mt-0.5">{opt.desc}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Scenario Sort Order */}
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-app-main">
+                      Scenario Sort Order
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: 'number', title: 'Scenario Number (#1, #2...)' },
+                          { id: 'grade_desc', title: 'Highest Grade First (A++ to C)' },
+                        ] as Array<{ id: ScenarioSortMode; title: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => monitoring?.updateFeaturePreferences({ scenarioSortMode: opt.id })}
+                          aria-pressed={featurePrefs.scenarioSortMode === opt.id}
+                          className={`px-3 py-2 rounded-md border text-xs font-semibold text-left transition-colors cursor-pointer ${
+                            featurePrefs.scenarioSortMode === opt.id
+                              ? 'bg-emerald-theme text-white border-emerald-600'
+                              : 'bg-app-main border-app text-app-main hover:bg-app-field'
+                          }`}
+                        >
+                          {opt.title}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Live Workspace View (Strictly 2 views) */}
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-app-main">
+                      Live Workspace
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: 'classic', title: 'View 1 — Classic', desc: 'Full 2-column execution board' },
+                          { id: 'focus', title: 'View 2 — Focus', desc: 'Single-column 8-step priority sequence' },
+                        ] as Array<{ id: LiveDisplayView; title: string; desc: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => monitoring?.updateFeaturePreferences({ liveView: opt.id })}
+                          aria-pressed={featurePrefs.liveView === opt.id}
+                          className={`text-left p-2.5 rounded-md border transition-colors cursor-pointer ${
+                            featurePrefs.liveView === opt.id
+                              ? 'bg-emerald-pale border-emerald-500 text-app-main'
+                              : 'bg-app-main border-app text-app-secondary hover:text-app-main'
+                          }`}
+                        >
+                          <div className="text-xs font-bold text-app-main">{opt.title}</div>
+                          <div className="text-[10px] text-app-secondary mt-0.5">{opt.desc}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Analysis Reports List View */}
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-app-main">
+                      Analysis Reports List
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: 'classic', title: 'View 1 — Classic', desc: 'Clean report cards & tags' },
+                          { id: 'calendar', title: 'View 2 — Calendar', desc: 'Month / Week grid & daily reviews' },
+                        ] as Array<{ id: ReportsDisplayView; title: string; desc: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => monitoring?.updateFeaturePreferences({ reportsView: opt.id })}
+                          aria-pressed={featurePrefs.reportsView === opt.id}
+                          className={`text-left p-2.5 rounded-md border transition-colors cursor-pointer ${
+                            featurePrefs.reportsView === opt.id
+                              ? 'bg-emerald-pale border-emerald-500 text-app-main'
+                              : 'bg-app-main border-app text-app-secondary hover:text-app-main'
+                          }`}
+                        >
+                          <div className="text-xs font-bold text-app-main">{opt.title}</div>
+                          <div className="text-[10px] text-app-secondary mt-0.5">{opt.desc}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Calendar Cell Visibility Options */}
+                  <div className="space-y-2 pt-2 border-t border-app/60">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <div className="text-xs font-semibold text-app-main">
+                          Calendar Cell Items
+                        </div>
+                        <div className="text-[10px] text-app-secondary">
+                          Choose which details appear inside Calendar day cells (clean defaults keep cells calm).
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          monitoring?.resetFeaturePreferenceGroup([
+                            'calendarShowAnalysisCount',
+                            'calendarShowTradeCount',
+                            'calendarShowScenarioCount',
+                            'calendarShowReviewIndicator',
+                            'calendarShowEmptyDayLabels',
+                          ])
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium text-app-secondary hover:text-app-main bg-app-field border border-app rounded cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Reset Calendar Defaults</span>
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {(
+                        [
+                          { key: 'calendarShowAnalysisCount', label: 'Analysis count' },
+                          { key: 'calendarShowTradeCount', label: 'Trade count' },
+                          { key: 'calendarShowScenarioCount', label: 'Scenario count' },
+                          { key: 'calendarShowReviewIndicator', label: 'Review status indicator' },
+                          { key: 'calendarShowEmptyDayLabels', label: 'Empty-day labels' },
+                        ] as Array<{
+                          key:
+                            | 'calendarShowAnalysisCount'
+                            | 'calendarShowTradeCount'
+                            | 'calendarShowScenarioCount'
+                            | 'calendarShowReviewIndicator'
+                            | 'calendarShowEmptyDayLabels';
+                          label: string;
+                        }>
+                      ).map((item) => (
+                        <label
+                          key={item.key}
+                          className="flex items-center justify-between gap-2 px-2.5 py-2 rounded border border-app bg-app-main cursor-pointer text-[11px] font-medium text-app-main"
+                        >
+                          <span>{item.label}</span>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(featurePrefs[item.key])}
+                            onChange={(e) =>
+                              monitoring?.updateFeaturePreferences({ [item.key]: e.target.checked })
+                            }
+                            className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </section>
+
+                {/* GROUP 2: ANALYSIS & ALIGNMENT */}
+                <section className="p-3.5 rounded-lg border border-app bg-app-secondary/40 space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap border-b border-app/60 pb-2">
+                    <div>
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-app-main flex items-center gap-1.5">
+                        <Compass className="w-3.5 h-3.5 text-emerald-theme" />
+                        <span>Analysis &amp; Alignment</span>
+                      </div>
+                      <span className="text-[10px] text-app-secondary">
+                        Logic / Behavior · {user ? 'Cloud-synced' : 'Local'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        monitoring?.resetFeaturePreferenceGroup([
+                          'defaultTimeframeBiasMode',
+                          'enableAlignmentCelebration',
+                          'enableAlignmentNotifications',
+                          'showStructureFocus',
+                          'openStructureFocusByDefault',
+                        ])
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-app-secondary hover:text-app-main bg-app-field border border-app rounded cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Restore Defaults</span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-app-main">
+                      Default Timeframe Overall Bias Mode (New Analyses)
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          monitoring?.updateFeaturePreferences({ defaultTimeframeBiasMode: 'auto' })
+                        }
+                        aria-pressed={featurePrefs.defaultTimeframeBiasMode === 'auto'}
+                        className={`p-2 rounded-md border text-left transition-colors cursor-pointer ${
+                          featurePrefs.defaultTimeframeBiasMode === 'auto'
+                            ? 'bg-emerald-theme text-white border-emerald-600'
+                            : 'bg-app-main border-app text-app-main hover:bg-app-field'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">Auto</div>
+                        <div className="text-[10px] opacity-85">
+                          Auto-confirms when Swing, Internal &amp; Fractal are all Confirmed and match
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          monitoring?.updateFeaturePreferences({ defaultTimeframeBiasMode: 'manual' })
+                        }
+                        aria-pressed={featurePrefs.defaultTimeframeBiasMode === 'manual'}
+                        className={`p-2 rounded-md border text-left transition-colors cursor-pointer ${
+                          featurePrefs.defaultTimeframeBiasMode === 'manual'
+                            ? 'bg-emerald-theme text-white border-emerald-600'
+                            : 'bg-app-main border-app text-app-main hover:bg-app-field'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">Manual</div>
+                        <div className="text-[10px] opacity-85">
+                          Never overrides Overall Bias automatically
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+
+                  <label className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-app-main border border-app cursor-pointer">
+                    <div>
+                      <div className="text-xs font-semibold text-app-main flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-emerald-theme" />
+                        <span>Alignment Visual Celebration</span>
+                        <span className="text-[10px] font-normal text-app-secondary">(UI-only)</span>
+                      </div>
+                      <div className="text-[11px] text-app-secondary">
+                        Show a subtle confirmation glow/cue when a timeframe alignment becomes Confirmed.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={featurePrefs.enableAlignmentCelebration}
+                      onChange={(e) =>
+                        monitoring?.updateFeaturePreferences({
+                          enableAlignmentCelebration: e.target.checked,
+                        })
+                      }
+                      className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-app-main border border-app cursor-pointer">
+                    <div>
+                      <div className="text-xs font-semibold text-app-main">
+                        Confirmed Alignment Notifications{' '}
+                        <span className="text-[10px] font-normal text-app-secondary">(Behavior)</span>
+                      </div>
+                      <div className="text-[11px] text-app-secondary">
+                        Record an in-app Notification Centre item when timeframe or report alignment becomes Confirmed.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={featurePrefs.enableAlignmentNotifications}
+                      onChange={(e) =>
+                        monitoring?.updateFeaturePreferences({
+                          enableAlignmentNotifications: e.target.checked,
+                        })
+                      }
+                      className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-app-main border border-app cursor-pointer">
+                    <div>
+                      <div className="text-xs font-semibold text-app-main">
+                        Show Structure Focus{' '}
+                        <span className="text-[10px] font-normal text-app-secondary">(UI-only)</span>
+                      </div>
+                      <div className="text-[11px] text-app-secondary">
+                        Display the expandable Structure Focus summary card at the top of Analysis. Hiding it never erases data, alters alignment calculations, or affects saving.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="toggle-show-structure-focus"
+                      checked={featurePrefs.showStructureFocus !== false}
+                      onChange={(e) =>
+                        monitoring?.updateFeaturePreferences({
+                          showStructureFocus: e.target.checked,
+                        })
+                      }
+                      className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-app-main border border-app cursor-pointer">
+                    <div>
+                      <div className="text-xs font-semibold text-app-main">
+                        Open Structure Focus by default{' '}
+                        <span className="text-[10px] font-normal text-app-secondary">(UI-only)</span>
+                      </div>
+                      <div className="text-[11px] text-app-secondary">
+                        Expand Structure Focus automatically when opening Analysis. Collapsing it never alters stored data or alignment math.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="toggle-open-structure-focus-default"
+                      checked={Boolean(featurePrefs.openStructureFocusByDefault)}
+                      onChange={(e) =>
+                        monitoring?.updateFeaturePreferences({
+                          openStructureFocusByDefault: e.target.checked,
+                        })
+                      }
+                      className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+                    />
+                  </label>
+                </section>
+
+                {/* GROUP 3: NOTIFICATIONS & REVIEW REMINDERS */}
+                <section className="p-3.5 rounded-lg border border-app bg-app-secondary/40 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap border-b border-app/60 pb-2">
+                    <div>
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-app-main flex items-center gap-1.5">
+                        <Bell className="w-3.5 h-3.5 text-emerald-theme" />
+                        <span>Notifications &amp; Review Reminders</span>
+                      </div>
+                      <span className="text-[10px] text-app-secondary">
+                        Behavior &amp; UI · {user ? 'Cloud-synced' : 'Local'} · Foreground in-app only
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        monitoring?.resetFeaturePreferenceGroup([
+                          'enablePriceAlertNotifications',
+                          'enableReviewReminders',
+                          'includeEmptyReviewReminderDays',
+                          'weeklyCompletesDailyReview',
+                        ])
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-app-secondary hover:text-app-main bg-app-field border border-app rounded cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Restore Defaults</span>
+                    </button>
+                  </div>
+
+                  {(
+                    [
+                      {
+                        key: 'enablePriceAlertNotifications',
+                        label: 'Price Alert Notifications',
+                        tag: 'Behavior',
+                        desc: 'Emit Notification Centre entries when armed Live price rules cross target or enter zone.',
+                      },
+                      {
+                        key: 'enableReviewReminders',
+                        label: 'Previous-Day Final Review Reminders',
+                        tag: 'Behavior',
+                        desc: 'Create up to 1 grouped daily reminder on first app open if recent prior days are unfinalized.',
+                      },
+                      {
+                        key: 'includeEmptyReviewReminderDays',
+                        label: 'Include Empty Days in Review Reminders',
+                        tag: 'Behavior',
+                        desc: 'Also remind for yesterday even if zero reports, trades, or daily notes were logged.',
+                      },
+                      {
+                        key: 'weeklyCompletesDailyReview',
+                        label: 'Finalized Weekly Review Satisfies Daily Reminder',
+                        tag: 'Behavior',
+                        desc: 'Suppress daily review reminders for days covered by a finalized Weekly Review.',
+                      },
+                    ] as Array<{
+                      key:
+                        | 'enablePriceAlertNotifications'
+                        | 'enableReviewReminders'
+                        | 'includeEmptyReviewReminderDays'
+                        | 'weeklyCompletesDailyReview';
+                      label: string;
+                      tag: string;
+                      desc: string;
+                    }>
+                  ).map((item) => (
+                    <label
+                      key={item.key}
+                      className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-app-main border border-app cursor-pointer"
+                    >
+                      <div>
+                        <div className="text-xs font-semibold text-app-main">
+                          {item.label}{' '}
+                          <span className="text-[10px] font-normal text-app-secondary">({item.tag})</span>
+                        </div>
+                        <div className="text-[11px] text-app-secondary">{item.desc}</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(featurePrefs[item.key])}
+                        onChange={(e) =>
+                          monitoring?.updateFeaturePreferences({ [item.key]: e.target.checked })
+                        }
+                        className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+                      />
+                    </label>
+                  ))}
+                </section>
+
+                {/* GROUP 4: TIMEZONE & LIVE DAILY LIFECYCLE */}
+                <section className="p-3.5 rounded-lg border border-app bg-app-secondary/40 space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap border-b border-app/60 pb-2">
+                    <div>
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-app-main flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5 text-emerald-theme" />
+                        <span>Timezone &amp; Live Daily Rollover</span>
+                      </div>
+                      <span className="text-[10px] text-app-secondary">
+                        Logic / Behavior · {user ? 'Cloud-synced' : 'Local'} · Governs Calendar days, Reviews &amp; Live rollover
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const sys = getResolvedDefaultTimezone();
+                        setPendingTimezone(sys);
+                        monitoring?.resetFeaturePreferenceGroup(['timezone']);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-app-secondary hover:text-app-main bg-app-field border border-app rounded cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Restore System ({systemTz})</span>
+                    </button>
+                  </div>
+
+                  <div className="p-2.5 rounded-md bg-app-main border border-app text-[11px] space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-app-secondary">Active timezone:</span>
+                      <span className="font-mono font-bold text-app-main">{featurePrefs.timezone}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-app-secondary">Current date in active timezone:</span>
+                      <span className="font-mono font-semibold text-emerald-theme">{activeTodayKey}</span>
+                    </div>
+                    {monitoring?.liveWorkspace.sessionDate && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-app-secondary">Active Live session date:</span>
+                        <span className="font-mono text-app-main">{monitoring.liveWorkspace.sessionDate}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="settings-timezone-select" className="block text-[10px] font-semibold uppercase tracking-wider text-app-secondary mb-1">
+                        Select Timezone
+                      </label>
+                      <select
+                        id="settings-timezone-select"
+                        value={pendingTimezone}
+                        onChange={(e) => {
+                          setTimezoneError(null);
+                          setTimezoneNotice(null);
+                          setPendingTimezone(e.target.value);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded bg-app-main border border-app text-xs font-mono text-app-main"
+                      >
+                        {tzOptions.map((tz) => (
+                          <option key={tz} value={tz}>
+                            {tz}{tz === systemTz ? ' (Device System)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="settings-custom-tz" className="block text-[10px] font-semibold uppercase tracking-wider text-app-secondary mb-1">
+                        Or Custom IANA Timezone
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          id="settings-custom-tz"
+                          type="text"
+                          value={customTimezoneInput}
+                          onChange={(e) => setCustomTimezoneInput(e.target.value)}
+                          placeholder="e.g. Asia/Kolkata"
+                          className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-app-main border border-app text-xs font-mono text-app-main"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleApplyCustomTz}
+                          className="px-2.5 py-1.5 rounded bg-app-field border border-app text-xs font-semibold text-app-main hover:bg-app-main cursor-pointer shrink-0"
+                        >
+                          Preview
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {timezoneError && (
+                    <div className="p-2 rounded bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 text-[11px] text-rose-700 dark:text-rose-300">
+                      {timezoneError}
+                    </div>
+                  )}
+
+                  {timezoneNotice && (
+                    <div className="p-2 rounded bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 text-[11px] text-emerald-800 dark:text-emerald-200 flex items-center gap-1.5">
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      <span>{timezoneNotice}</span>
+                    </div>
+                  )}
+
+                  {hasPendingTzChange && rolloverPreview && (
+                    <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 space-y-2 text-[11px]">
+                      <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 shrink-0" />
+                        <span>Rollover Impact Preview: {pendingTimezone}</span>
+                      </div>
+                      <div className="text-amber-800 dark:text-amber-300 space-y-1">
+                        <div>
+                          Calendar date in <span className="font-mono font-semibold">{pendingTimezone}</span> is{' '}
+                          <span className="font-mono font-bold">{proposedTodayKey}</span> (currently{' '}
+                          <span className="font-mono">{activeTodayKey}</span>).
+                        </div>
+                        {rolloverPreview.rolledOver ? (
+                          <div className="font-semibold">
+                            {rolloverPreview.archiveToSave
+                              ? `Applying will archive your active Live session (${rolloverPreview.archiveToSave.sessionDate}) to Previous Live Days and start a fresh Live session for ${proposedTodayKey}.`
+                              : `Applying will advance your empty Live session date to ${proposedTodayKey}.`}
+                          </div>
+                        ) : (
+                          <div>
+                            Applying updates your timezone cleanly without archiving or resetting your active Live session.
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setPendingTimezone(featurePrefs.timezone)}
+                          className="px-2.5 py-1 rounded border border-app bg-app-main text-xs font-medium text-app-secondary hover:text-app-main cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleApplyTimezone}
+                          className="px-3 py-1 rounded bg-emerald-theme hover:bg-emerald-theme-hover text-white text-xs font-semibold cursor-pointer"
+                        >
+                          Apply Timezone
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              </div>
+            );
+          })()}
+
+          {/* SECTION: STRATEGIES MANAGEMENT */}
+          {activeTab === 'strategies' && (
+            <div className="space-y-3">
+              <StrategiesSection
+                userId={user?.id}
+                onStrategiesChanged={() => {
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('abmax:strategies-updated'));
+                  }
+                }}
+              />
+            </div>
+          )}
+
           {/* SECTION: JOURNAL VISIBILITY */}
           {activeTab === 'journal_visibility' && (
             <div className="space-y-4">
@@ -1139,6 +1966,221 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   );
                 })}
               </div>
+
+              {/* Daily Discipline Goals Configuration */}
+              {(() => {
+                const dd = featurePrefs.dailyDiscipline || createDefaultDailyDisciplineGoalsConfig();
+                const weekdays: Array<{ num: number; short: string }> = [
+                  { num: 1, short: 'Mon' },
+                  { num: 2, short: 'Tue' },
+                  { num: 3, short: 'Wed' },
+                  { num: 4, short: 'Thu' },
+                  { num: 5, short: 'Fri' },
+                  { num: 6, short: 'Sat' },
+                  { num: 7, short: 'Sun' },
+                ];
+                return (
+                  <section
+                    data-testid="daily-discipline-goals-settings"
+                    className="p-3.5 rounded-lg border border-app bg-app-secondary/40 space-y-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-app/60 pb-2">
+                      <div>
+                        <div className="text-xs font-bold text-app-main flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5 text-emerald-theme" />
+                          <span>Daily Discipline Goals</span>
+                        </div>
+                        <p className="text-[11px] text-app-secondary">
+                          Process consistency goals (analyses + closing assessments). Target changes apply from today ({formatDateInTimezone(new Date(), featurePrefs.timezone)}) without altering earlier days.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <label className="flex items-center justify-between gap-2 p-2.5 rounded-md border border-app bg-app-main cursor-pointer">
+                        <div>
+                          <div className="text-xs font-semibold text-app-main">Enable Daily Goals</div>
+                          <div className="text-[10px] text-app-secondary">Track daily process targets</div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={dd.enabled}
+                          onChange={(e) =>
+                            void monitoring?.updateDailyDisciplineGoals({ enabled: e.target.checked })
+                          }
+                          className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                        />
+                      </label>
+
+                      <label className="flex items-center justify-between gap-2 p-2.5 rounded-md border border-app bg-app-main cursor-pointer">
+                        <div>
+                          <div className="text-xs font-semibold text-app-main">Show Daily Discipline Card</div>
+                          <div className="text-[10px] text-app-secondary">Visible at top of Performance</div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={dd.showCard}
+                          onChange={(e) =>
+                            void monitoring?.updateDailyDisciplineGoals({ showCard: e.target.checked })
+                          }
+                          className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="p-2.5 rounded-md border border-app bg-app-main space-y-1">
+                        <label
+                          htmlFor="dd-analysis-target"
+                          className="block text-[11px] font-semibold text-app-main"
+                        >
+                          Analysis target per day
+                        </label>
+                        <input
+                          id="dd-analysis-target"
+                          type="number"
+                          min={1}
+                          max={20}
+                          inputMode="numeric"
+                          value={dd.analysisTargetPerDay}
+                          onChange={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            if (Number.isFinite(parsed) && parsed >= 1) {
+                              void monitoring?.updateDailyDisciplineGoals({
+                                analysisTargetPerDay: parsed,
+                              });
+                            }
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded border border-app bg-app-field text-xs font-semibold text-app-main tabular-nums"
+                        />
+                        <span className="text-[10px] text-app-secondary block">
+                          Positive integer (default 1)
+                        </span>
+                      </div>
+
+                      <div className="p-2.5 rounded-md border border-app bg-app-main space-y-1">
+                        <label
+                          htmlFor="dd-assessment-target"
+                          className="block text-[11px] font-semibold text-app-main"
+                        >
+                          Closing-assessment target per day
+                        </label>
+                        <input
+                          id="dd-assessment-target"
+                          type="number"
+                          min={1}
+                          max={20}
+                          inputMode="numeric"
+                          value={dd.closingAssessmentTargetPerDay}
+                          onChange={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            if (Number.isFinite(parsed) && parsed >= 1) {
+                              void monitoring?.updateDailyDisciplineGoals({
+                                closingAssessmentTargetPerDay: parsed,
+                              });
+                            }
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded border border-app bg-app-field text-xs font-semibold text-app-main tabular-nums"
+                        />
+                        <span className="text-[10px] text-app-secondary block">
+                          Positive integer (default 1)
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="p-2.5 rounded-md border border-app bg-app-main space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-app-main">Active days</span>
+                        <div className="inline-flex rounded-md border border-app bg-app-field p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void monitoring?.updateDailyDisciplineGoals({
+                                activeDaysMode: 'every_day',
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded font-semibold cursor-pointer transition-colors ${
+                              dd.activeDaysMode === 'every_day'
+                                ? 'bg-emerald-theme text-white'
+                                : 'text-app-secondary hover:text-app-main'
+                            }`}
+                          >
+                            Every day
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void monitoring?.updateDailyDisciplineGoals({
+                                activeDaysMode: 'weekdays',
+                              })
+                            }
+                            className={`px-2.5 py-1 rounded font-semibold cursor-pointer transition-colors ${
+                              dd.activeDaysMode === 'weekdays'
+                                ? 'bg-emerald-theme text-white'
+                                : 'text-app-secondary hover:text-app-main'
+                            }`}
+                          >
+                            Custom weekdays
+                          </button>
+                        </div>
+                      </div>
+
+                      {dd.activeDaysMode === 'weekdays' && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {weekdays.map((wd) => {
+                            const selected = dd.activeWeekdays.includes(wd.num);
+                            return (
+                              <button
+                                key={wd.num}
+                                type="button"
+                                aria-pressed={selected}
+                                onClick={() => {
+                                  const next = selected
+                                    ? dd.activeWeekdays.filter((d) => d !== wd.num)
+                                    : [...dd.activeWeekdays, wd.num].sort((a, b) => a - b);
+                                  if (next.length > 0) {
+                                    void monitoring?.updateDailyDisciplineGoals({
+                                      activeWeekdays: next,
+                                    });
+                                  }
+                                }}
+                                className={`px-2.5 py-1.5 min-h-[34px] rounded-md text-xs font-semibold border transition-colors cursor-pointer ${
+                                  selected
+                                    ? 'bg-emerald-theme text-white border-emerald-600'
+                                    : 'bg-app-field text-app-secondary border-app hover:text-app-main'
+                                }`}
+                              >
+                                {wd.short}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <label className="flex items-center justify-between gap-2 p-2.5 rounded-md border border-app bg-app-main cursor-pointer">
+                      <div>
+                        <div className="text-xs font-semibold text-app-main">
+                          Optional in-app Daily Discipline reminder
+                        </div>
+                        <div className="text-[10px] text-app-secondary">
+                          Gentle Notification Centre nudge once per active day when targets remain open (local only)
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={dd.enableInAppReminder}
+                        onChange={(e) =>
+                          void monitoring?.updateDailyDisciplineGoals({
+                            enableInAppReminder: e.target.checked,
+                          })
+                        }
+                        className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                      />
+                    </label>
+                  </section>
+                );
+              })()}
             </div>
           )}
 
@@ -1184,11 +2226,123 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </p>
                   </div>
 
+                  {/* Workspace Timeframes & Alignment Matrix */}
+                  <section className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold uppercase tracking-wider text-app-secondary">
+                          Timeframes &amp; Alignment Scope
+                        </div>
+                        <p className="text-[11px] text-app-secondary">
+                          Core 8 timeframes remain default. Optional extended timeframes stay hidden and excluded from Overall Alignment unless you turn them on. <strong>1M</strong> is strictly 1 Minute.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-bold text-app-main">Core Timeframes (8)</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {TIMEFRAME_ORDER.map((tf) => {
+                          const shown = visibilityConfig.timeframes?.[tf] !== false;
+                          const aligned =
+                            (visibilityConfig.alignmentTimeframes ||
+                              createDefaultAlignmentTimeframesMap())[tf] === true;
+                          return (
+                            <div
+                              key={tf}
+                              data-testid={`tf-matrix-row-${tf}`}
+                              className="p-2.5 rounded-lg border border-app bg-app-main flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold text-app-main truncate">
+                                  {getTimeframeDisplayLabel(tf)}
+                                </div>
+                                <div className="text-[10px] text-app-secondary truncate">
+                                  {getTimeframeLongLabel(tf)}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0 text-[11px]">
+                                <label className="inline-flex items-center gap-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={shown}
+                                    onChange={() => toggleTimeframeVis(tf)}
+                                    className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                                  />
+                                  <span className="text-app-secondary">Show</span>
+                                </label>
+                                <label className="inline-flex items-center gap-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={aligned}
+                                    onChange={() => toggleAlignmentTimeframe(tf)}
+                                    className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                                  />
+                                  <span className="text-app-secondary">Align</span>
+                                </label>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 pt-1">
+                      <div className="text-[11px] font-bold text-app-main">
+                        Optional Extended Timeframes (15)
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {EXTENDED_TIMEFRAME_ORDER.map((tf) => {
+                          const shown = visibilityConfig.timeframes?.[tf] === true;
+                          const aligned =
+                            (visibilityConfig.alignmentTimeframes ||
+                              createDefaultAlignmentTimeframesMap())[tf] === true;
+                          return (
+                            <div
+                              key={tf}
+                              data-testid={`tf-matrix-row-${tf}`}
+                              className="p-2.5 rounded-lg border border-app bg-app-secondary/40 flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold text-app-main truncate">
+                                  {getTimeframeDisplayLabel(tf)}
+                                </div>
+                                <div className="text-[10px] text-app-secondary truncate">
+                                  {getTimeframeLongLabel(tf)}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0 text-[11px]">
+                                <label className="inline-flex items-center gap-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={shown}
+                                    onChange={() => toggleTimeframeVis(tf)}
+                                    className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                                  />
+                                  <span className="text-app-secondary">Show</span>
+                                </label>
+                                <label className="inline-flex items-center gap-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={aligned}
+                                    onChange={() => toggleAlignmentTimeframe(tf)}
+                                    className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                                  />
+                                  <span className="text-app-secondary">Align</span>
+                                </label>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </section>
+
                   {/* Timeframe Dropdown and Per-Timeframe Visibility in Editor */}
                   <section className="space-y-4">
                     <div>
                       <label htmlFor="editor-timeframe-select" className="block text-xs font-semibold uppercase tracking-wider text-app-secondary mb-1.5">
-                        Timeframe
+                        Configure Deep Fields for Timeframe
                       </label>
                       <div className="relative inline-block w-full sm:w-64">
                         <select
@@ -1207,27 +2361,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </div>
 
-                    {/* Show this timeframe switch */}
-                    <div className="flex items-center justify-between p-3 rounded-lg border border-app bg-app-secondary/50">
-                      <div>
-                        <div className="text-xs font-bold text-app-main">Show this timeframe</div>
-                        <div className="text-[11px] text-app-secondary">
-                          Control overall visibility of {selectedEditorTf} in the Analysis editor
+                    {/* Show this timeframe & Include in alignment switches */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="flex items-center justify-between p-3 rounded-lg border border-app bg-app-secondary/50 gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-app-main">Show in Analysis</div>
+                          <div className="text-[11px] text-app-secondary">
+                            Visibility of {getTimeframeDisplayLabel(selectedEditorTf)} in editor
+                          </div>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => toggleTimeframeVis(selectedEditorTf)}
+                          className={`px-3.5 py-1.5 rounded-md text-xs font-bold transition-colors cursor-pointer border shrink-0 ${
+                            visibilityConfig.timeframes[selectedEditorTf] !== false
+                              ? 'bg-emerald-theme text-white border-emerald-600 shadow-2xs'
+                              : 'bg-app-field text-app-secondary border-app hover:text-app-main'
+                          }`}
+                          aria-pressed={visibilityConfig.timeframes[selectedEditorTf] !== false}
+                          aria-label={`${visibilityConfig.timeframes[selectedEditorTf] !== false ? 'Hide' : 'Show'} ${selectedEditorTf} timeframe`}
+                        >
+                          {visibilityConfig.timeframes[selectedEditorTf] !== false ? 'Hide' : 'Show'}
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => toggleTimeframeVis(selectedEditorTf)}
-                        className={`px-3.5 py-1.5 rounded-md text-xs font-bold transition-colors cursor-pointer border ${
-                          visibilityConfig.timeframes[selectedEditorTf] !== false
-                            ? 'bg-emerald-theme text-white border-emerald-600 shadow-2xs'
-                            : 'bg-app-field text-app-secondary border-app hover:text-app-main'
-                        }`}
-                        aria-pressed={visibilityConfig.timeframes[selectedEditorTf] !== false}
-                        aria-label={`${visibilityConfig.timeframes[selectedEditorTf] !== false ? 'Hide' : 'Show'} ${selectedEditorTf} timeframe`}
-                      >
-                        {visibilityConfig.timeframes[selectedEditorTf] !== false ? 'Hide' : 'Show'}
-                      </button>
+
+                      <div className="flex items-center justify-between p-3 rounded-lg border border-app bg-app-secondary/50 gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-app-main">Include in alignment</div>
+                          <div className="text-[11px] text-app-secondary">
+                            Count {getTimeframeDisplayLabel(selectedEditorTf)} in Overall Alignment
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => toggleAlignmentTimeframe(selectedEditorTf)}
+                          className={`px-3.5 py-1.5 rounded-md text-xs font-bold transition-colors cursor-pointer border shrink-0 ${
+                            (visibilityConfig.alignmentTimeframes ||
+                              createDefaultAlignmentTimeframesMap())[selectedEditorTf] === true
+                              ? 'bg-emerald-theme text-white border-emerald-600 shadow-2xs'
+                              : 'bg-app-field text-app-secondary border-app hover:text-app-main'
+                          }`}
+                          aria-pressed={
+                            (visibilityConfig.alignmentTimeframes ||
+                              createDefaultAlignmentTimeframesMap())[selectedEditorTf] === true
+                          }
+                          aria-label={`Toggle ${selectedEditorTf} in Overall Alignment`}
+                        >
+                          {(visibilityConfig.alignmentTimeframes ||
+                            createDefaultAlignmentTimeframesMap())[selectedEditorTf] === true
+                            ? 'Included'
+                            : 'Excluded'}
+                        </button>
+                      </div>
                     </div>
 
                     {/* Deep Analysis */}
@@ -1237,6 +2422,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <span className="text-[11px] font-semibold text-emerald-theme lowercase">
                           ({selectedEditorTf})
                         </span>
+                      </div>
+
+                      {/* Visibility Control for Auto/Manual Bias Selector */}
+                      <div className="flex items-center justify-between gap-3 p-2.5 sm:px-3 rounded-lg border border-app bg-app-main">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-xs font-semibold text-app-main">
+                            Show Auto / Manual Bias Controls
+                          </div>
+                          <div className="text-[11px] text-app-secondary">
+                            Controls whether the Auto/Manual selector appears inside Deep Analysis. Active mode remains{' '}
+                            <strong className="text-app-main capitalize">{featurePrefs.defaultTimeframeBiasMode}</strong>{' '}
+                            and hiding the selector never alters values or calculations.{' '}
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab('display_workflow')}
+                              className="text-emerald-theme font-semibold hover:underline cursor-pointer"
+                            >
+                              Manage Bias Calculation &rarr;
+                            </button>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="toggle-show-auto-manual-bias-controls"
+                          onClick={() =>
+                            monitoring?.updateFeaturePreferences({
+                              showAutoManualBiasControls: !featurePrefs.showAutoManualBiasControls,
+                            })
+                          }
+                          aria-pressed={featurePrefs.showAutoManualBiasControls}
+                          className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer border shrink-0 ${
+                            featurePrefs.showAutoManualBiasControls
+                              ? 'bg-emerald-theme text-white border-emerald-600 shadow-2xs'
+                              : 'bg-app-field text-app-secondary border-app hover:text-app-main'
+                          }`}
+                        >
+                          {featurePrefs.showAutoManualBiasControls ? 'Hide' : 'Show'}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 p-2.5 sm:px-3 rounded-lg border border-app bg-app-main">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-xs font-semibold text-app-main">
+                            Structure Focus Card
+                          </div>
+                          <div className="text-[11px] text-app-secondary">
+                            {featurePrefs.showStructureFocus !== false ? 'Shown' : 'Hidden'} ·{' '}
+                            {featurePrefs.openStructureFocusByDefault ? 'Open by default' : 'Collapsed by default'}.{' '}
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab('display_workflow')}
+                              className="text-emerald-theme font-semibold hover:underline cursor-pointer"
+                            >
+                              Configure Structure Focus &rarr;
+                            </button>
+                          </div>
+                        </div>
                       </div>
 
                       <div className="divide-y divide-app border border-app rounded-lg bg-app-field/30 overflow-hidden">
@@ -1499,6 +2741,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {[
                         { key: 'openingCandleLevels', label: 'Opening Candle Levels' },
                         { key: 'generalSupplyDemand', label: 'General Supply & Demand Entries' },
+                        { key: 'retailStrategy', label: 'Retail Strategy' },
                         { key: 'overallNotes', label: 'Overall Notes' },
                         { key: 'matchingValues', label: 'Matching Values' },
                       ].map(({ key, label }) => {

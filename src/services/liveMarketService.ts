@@ -202,10 +202,27 @@ export function evaluateLiveScenarioConditions(
  */
 export async function fetchPublicQuoteForPair(
   pair: string,
-  staleThresholdMs: number = 60000
-): Promise<LiveQuoteState> {
+  staleThresholdMs: number = 60000,
+  options?: { signal?: AbortSignal }
+): Promise<LiveQuoteState & { abortedByCaller?: boolean }> {
   const normalized = normalizeInstrumentSymbol(pair || '');
   const now = Date.now();
+  const externalSignal = options?.signal;
+
+  if (externalSignal?.aborted) {
+    return {
+      mode: 'public_rest',
+      provider: normalized === 'BTCUSD' ? 'Coinbase BTC-USD' : 'Manual observation required',
+      price: null,
+      priceType: normalized === 'BTCUSD' ? 'last' : 'manual',
+      providerTimestamp: null,
+      timestamp: null,
+      fetchedAt: now,
+      status: 'disconnected',
+      staleThresholdMs,
+      abortedByCaller: true,
+    };
+  }
 
   if (normalized === 'BTCUSD') {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -224,6 +241,14 @@ export async function fetchPublicQuoteForPair(
     }
 
     const controller = new AbortController();
+    let callerAborted = false;
+    const onExternalAbort = () => {
+      callerAborted = true;
+      controller.abort();
+    };
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const res = await fetch('https://api.coinbase.com/v2/prices/BTC-USD/spot', {
@@ -286,13 +311,18 @@ export async function fetchPublicQuoteForPair(
         fetchedAt: now,
         status: 'disconnected',
         staleThresholdMs,
-        error:
-          (err as Error)?.name === 'AbortError'
-            ? 'Coinbase BTC-USD request timed out (offline or blocked).'
-            : 'Unable to reach Coinbase BTC-USD public quote API (offline or CORS/network restriction).',
+        abortedByCaller: callerAborted,
+        error: callerAborted
+          ? undefined
+          : (err as Error)?.name === 'AbortError'
+          ? 'Coinbase BTC-USD request timed out (offline or blocked).'
+          : 'Unable to reach Coinbase BTC-USD public quote API (offline or CORS/network restriction).',
       };
     } finally {
       clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 

@@ -1,5 +1,5 @@
 import { supabase, supabaseUrl, supabaseKey, isSupabaseConfigured } from './supabase';
-import { SavedReport, ReportPresentationConfig } from '../types/journal';
+import { SavedReport, ReportPresentationConfig, getAlignmentTimeframes } from '../types/journal';
 import { calculateOverallAlignment } from '../utils/analysisUtils';
 import { uploadReportToCloud } from './cloudSync';
 
@@ -132,7 +132,10 @@ export async function sendReportToTelegram({
   formData.append('requestId', requestId);
   formData.append('pair', report.pair || 'UNKNOWN');
   formData.append('date', report.date || '');
-  formData.append('alignment', calculateOverallAlignment(report.timeframes).label);
+  formData.append(
+    'alignment',
+    calculateOverallAlignment(report.timeframes, getAlignmentTimeframes(report.visibilityConfig)).label
+  );
   formData.append('title', report.title || '');
   formData.append('file', pdfBlob, filename || `ABMAX_${report.pair}_${report.date}.pdf`);
 

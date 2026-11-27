@@ -1,17 +1,76 @@
 import {
+  ALL_TIMEFRAME_ORDER,
   AnalysisData,
+  AppFeaturePreferences,
+  createDefaultDailyDisciplineGoalsConfig,
+  DailyDayMeta,
+  DailyDisciplineGoalsConfig,
+  DailyDisciplineTargetHistoryEntry,
+  DayCurrencyPnlSummary,
+  EXTENDED_TIMEFRAME_ORDER,
+  FinalReviewSnapshot,
+  getAlignmentTimeframes,
+  getTimeframeDisplayLabel,
+  IndividualReportAssessment,
+  MajorLiquidityItem,
+  normalizeDailyDisciplineGoalsConfig,
+  normalizeDailyDisciplineTargetHistory,
+  normalizeScenarioMeta,
+  OpeningCandleEntry,
   OverallBias,
   PlannedRRChoice,
+  PlannedScenario,
   RecordedTrade,
   SavedReport,
+  SCENARIO_GRADE_OPTIONS,
+  ScenarioSortMode,
+  SelectedDaySummaryMetrics,
   SetupValidity,
   TIMEFRAME_ORDER,
   TimeframeData,
   TimeframeId,
-  MajorLiquidityItem,
-  OpeningCandleEntry,
   normalizeStructureDirectionAndConfirmation,
 } from '../types/journal';
+
+export function isTimeframeDataPopulated(tfd?: TimeframeData | null): boolean {
+  if (!tfd) return false;
+  return Boolean(
+    tfd.overallBias ||
+      (tfd.biasSpecific || '').trim().length > 0 ||
+      (tfd.personalBiasNotes || '').trim().length > 0 ||
+      (tfd.note || '').trim().length > 0 ||
+      Boolean(tfd.chartImageId) ||
+      tfd.isSaved === true ||
+      Boolean(tfd.priceLocation?.location) ||
+      Boolean((tfd.priceLocation?.levelRange || '').trim()) ||
+      Boolean(tfd.swing?.direction) ||
+      Boolean((tfd.swing?.high || '').trim()) ||
+      Boolean((tfd.swing?.low || '').trim()) ||
+      Boolean((tfd.swing?.bosAt || '').trim()) ||
+      (tfd.swing?.history || []).length > 0 ||
+      Boolean(tfd.internal?.direction) ||
+      Boolean((tfd.internal?.high || '').trim()) ||
+      Boolean((tfd.internal?.low || '').trim()) ||
+      Boolean((tfd.internal?.ibosAt || '').trim()) ||
+      (tfd.internal?.history || []).length > 0 ||
+      Boolean(tfd.fractal?.direction) ||
+      Boolean((tfd.fractal?.fractalBosAt || '').trim()) ||
+      Boolean((tfd.fractal?.interpretation || '').trim()) ||
+      Boolean(tfd.fractal?.swingRelation) ||
+      (tfd.fractal?.history || []).length > 0 ||
+      (tfd.supplyLevels || []).length > 0 ||
+      (tfd.demandLevels || []).length > 0 ||
+      (tfd.supportLevels || []).length > 0 ||
+      (tfd.resistanceLevels || []).length > 0 ||
+      (tfd.liquidityLevels || []).length > 0 ||
+      Boolean((tfd.pmh || '').trim()) ||
+      Boolean((tfd.pml || '').trim()) ||
+      Boolean((tfd.pwh || '').trim()) ||
+      Boolean((tfd.pwl || '').trim()) ||
+      Boolean((tfd.pdh || '').trim()) ||
+      Boolean((tfd.pdl || '').trim())
+  );
+}
 
 export interface AlignmentResult {
   status: 'ALIGNED' | 'WAITING' | 'MIXED';
@@ -27,7 +86,7 @@ export interface AlignmentResult {
  * Otherwise show Waiting / Mixed.
  */
 export function calculateOverallAlignment(
-  timeframes: Record<TimeframeId, TimeframeData>,
+  timeframes: Partial<Record<TimeframeId, TimeframeData>>,
   enabledTimeframes?: TimeframeId[]
 ): AlignmentResult {
   if (!timeframes) {
@@ -40,9 +99,10 @@ export function calculateOverallAlignment(
     };
   }
 
-  const activeTfs = (enabledTimeframes && enabledTimeframes.length > 0)
-    ? enabledTimeframes
-    : TIMEFRAME_ORDER.filter((tf) => Boolean(timeframes[tf]));
+  const activeTfs =
+    enabledTimeframes !== undefined
+      ? enabledTimeframes
+      : TIMEFRAME_ORDER.filter((tf) => Boolean(timeframes[tf]));
 
   const total = activeTfs.length;
   if (total === 0) {
@@ -104,7 +164,10 @@ export function getReportBiasSummary(report: SavedReport): {
   summary: string;
   badgeClass: string;
 } {
-  const alignment = calculateOverallAlignment(report.timeframes);
+  const alignment = calculateOverallAlignment(
+    report.timeframes,
+    getAlignmentTimeframes(report.visibilityConfig)
+  );
   if (!alignment.isComplete) {
     return {
       summary: 'Incomplete',
@@ -206,7 +269,7 @@ export interface MatchingPriceGroup {
  * Groups equal values and lists timeframe/field locations.
  */
 export function findMatchingValues(
-  timeframes: Record<TimeframeId, TimeframeData>,
+  timeframes: Partial<Record<TimeframeId, TimeframeData>> & Record<string, TimeframeData>,
   additionalSources?: {
     supplyDemandLevels?: Array<{ timeframe: TimeframeId; supply?: string; demand?: string }>;
     openingCandles?: Array<{ session: string; level: string }>;
@@ -224,8 +287,15 @@ export function findMatchingValues(
     }
   >();
 
-  for (const tf of TIMEFRAME_ORDER) {
-    const data = timeframes[tf];
+  const orderedKeys = Array.from(
+    new Set([
+      ...ALL_TIMEFRAME_ORDER,
+      ...Object.keys(timeframes || {}),
+    ])
+  ) as TimeframeId[];
+
+  for (const tf of orderedKeys) {
+    const data = timeframes?.[tf];
     if (!data) continue;
 
     const fieldsToCheck: Array<{ field: string; val?: string }> = [
@@ -436,10 +506,15 @@ export function generateReportsCsv(reports: SavedReport[]): string {
     'Status',
     'Created At',
     'Updated At',
+    'Extended Timeframes',
+    'Retail Strategies',
   ];
 
   const rows = reports.map((r) => {
-    const alignment = calculateOverallAlignment(r.timeframes);
+    const alignment = calculateOverallAlignment(
+      r.timeframes,
+      getAlignmentTimeframes(r.visibilityConfig)
+    );
     const crossedLiq = (r.crossedLiquidity || []).join('; ');
     const sdLevels = (r.supplyDemandLevels || [])
       .map((sd) => `${sd.timeframe}: S[${sd.supply || '-'}] D[${sd.demand || '-'}]`)
@@ -457,6 +532,19 @@ export function generateReportsCsv(reports: SavedReport[]): string {
       .map(
         (t) =>
           `[${t.direction || '-'} (${t.scenarioLabel || 'Trade'}${t.strategy || t.strategySnapshot?.name || t.scenarioSnapshot?.strategy ? ` | Strategy: ${t.strategy || t.strategySnapshot?.name || t.scenarioSnapshot?.strategy}` : ''}) | Entry: ${t.entryPrice || '-'} SL: ${t.stopLoss || '-'} TP: ${t.takeProfit || '-'} Planned R:R: ${t.plannedRRChoice === 'Custom' ? t.plannedRRRatio || 'Custom' : t.plannedRRChoice || t.riskReward || '-'} Setup Validity: ${t.setupValidity || 'Not reviewed'} Outcome: ${t.outcome || '-'} Rules: ${t.rulesFollowed === false ? 'Broken' : 'Followed'}]`
+      )
+      .join('; ');
+    const extendedTfText = EXTENDED_TIMEFRAME_ORDER
+      .filter((tf) => isTimeframeDataPopulated(r.timeframes?.[tf]))
+      .map((tf) => {
+        const tfd = r.timeframes?.[tf];
+        return `${getTimeframeDisplayLabel(tf)}: Bias=${tfd?.overallBias || '-'}${tfd?.note ? ` (${tfd.note})` : ''}`;
+      })
+      .join('; ');
+    const retailText = (r.retailStrategies || [])
+      .map(
+        (entry) =>
+          `[${entry.type === 'chart_pattern' ? 'Pattern' : 'Indicator'} | ${getTimeframeDisplayLabel(entry.timeframe)} | ${entry.title || '-'} | ${entry.interpretation || '-'}${entry.recordedValue ? ` | Value: ${entry.recordedValue}` : ''}${entry.notes ? ` | ${entry.notes}` : ''}]`
       )
       .join('; ');
 
@@ -499,6 +587,8 @@ export function generateReportsCsv(reports: SavedReport[]): string {
       escapeCsvCell(r.status || 'Original'),
       escapeCsvCell(new Date(r.createdAt).toISOString()),
       escapeCsvCell(new Date(r.updatedAt).toISOString()),
+      escapeCsvCell(extendedTfText),
+      escapeCsvCell(retailText),
     ].join(',');
   });
 
@@ -825,8 +915,8 @@ export const CONFIGURED_TIMEFRAME_PAIRS: Array<[TimeframeId, TimeframeId]> = [
  */
 export function getTimeframePairAlignments(
   localTf: TimeframeId,
-  timeframes: Record<TimeframeId, TimeframeData>,
-  visibleTimeframes?: Record<TimeframeId, boolean>
+  timeframes: Partial<Record<TimeframeId, TimeframeData>>,
+  visibleTimeframes?: Partial<Record<TimeframeId, boolean>>
 ): TimeframePairAlignmentInfo[] {
   if (!timeframes) return [];
 
@@ -1063,46 +1153,33 @@ export function hasMeaningfulAnalysisWork(
   if ((data.crossedLiquidity || []).length > 0) return true;
   if ((data.openingCandles || []).length > 0) return true;
   if ((data.supplyDemandLevels || []).length > 0) return true;
+  if ((data.retailStrategies || []).length > 0) return true;
   if ((data.scenarios || []).length > 0) return true;
   if ((data.trades || []).length > 0) return true;
+  if (
+    data.focusConfig &&
+    (Boolean(data.focusConfig.linkedScenarioId) ||
+      Boolean(data.focusConfig.areaCheckedManually) ||
+      (data.focusConfig.extraFocusTimeframes || []).length > 0 ||
+      (data.focusConfig.referenceHtf && data.focusConfig.referenceHtf !== '4H') ||
+      data.focusConfig.confirmationLtf === '' ||
+      (data.focusConfig.confirmationLtf && data.focusConfig.confirmationLtf !== '15M') ||
+      Boolean(data.focusConfig.entryTf))
+  ) {
+    return true;
+  }
 
-  for (const tf of TIMEFRAME_ORDER) {
+  const tfKeys = Array.from(
+    new Set([
+      ...ALL_TIMEFRAME_ORDER,
+      ...Object.keys(data.timeframes || {}),
+    ])
+  ) as TimeframeId[];
+
+  for (const tf of tfKeys) {
     const tfd = data.timeframes?.[tf];
     if (!tfd) continue;
-    if (
-      tfd.overallBias ||
-      (tfd.biasSpecific || '').trim().length > 0 ||
-      (tfd.personalBiasNotes || '').trim().length > 0 ||
-      (tfd.note || '').trim().length > 0 ||
-      Boolean(tfd.chartImageId) ||
-      tfd.isSaved === true ||
-      Boolean(tfd.priceLocation?.location) ||
-      Boolean((tfd.priceLocation?.levelRange || '').trim()) ||
-      Boolean(tfd.swing?.direction) ||
-      Boolean((tfd.swing?.high || '').trim()) ||
-      Boolean((tfd.swing?.low || '').trim()) ||
-      Boolean((tfd.swing?.bosAt || '').trim()) ||
-      (tfd.swing?.history || []).length > 0 ||
-      Boolean(tfd.internal?.direction) ||
-      Boolean((tfd.internal?.high || '').trim()) ||
-      Boolean((tfd.internal?.low || '').trim()) ||
-      Boolean((tfd.internal?.ibosAt || '').trim()) ||
-      (tfd.internal?.history || []).length > 0 ||
-      Boolean(tfd.fractal?.direction) ||
-      Boolean((tfd.fractal?.fractalBosAt || '').trim()) ||
-      (tfd.fractal?.history || []).length > 0 ||
-      (tfd.supplyLevels || []).length > 0 ||
-      (tfd.demandLevels || []).length > 0 ||
-      (tfd.supportLevels || []).length > 0 ||
-      (tfd.resistanceLevels || []).length > 0 ||
-      (tfd.liquidityLevels || []).length > 0 ||
-      Boolean((tfd.pmh || '').trim()) ||
-      Boolean((tfd.pml || '').trim()) ||
-      Boolean((tfd.pwh || '').trim()) ||
-      Boolean((tfd.pwl || '').trim()) ||
-      Boolean((tfd.pdh || '').trim()) ||
-      Boolean((tfd.pdl || '').trim())
-    ) {
+    if (isTimeframeDataPopulated(tfd)) {
       return true;
     }
   }
@@ -1114,7 +1191,7 @@ export function hasMeaningfulAnalysisWork(
  * AND Confirmed (no Waiting confirmation, no Neutral/Not sure bias, no conflicting/Waiting structure).
  */
 export function areRequiredTimeframesConfirmedAligned(
-  timeframes?: Record<TimeframeId, TimeframeData> | null,
+  timeframes?: (Partial<Record<TimeframeId, TimeframeData>> & Record<string, TimeframeData>) | null,
   enabledTimeframes?: TimeframeId[]
 ): {
   aligned: boolean;
@@ -1126,7 +1203,7 @@ export function areRequiredTimeframesConfirmedAligned(
   }
 
   const activeTfs =
-    enabledTimeframes && enabledTimeframes.length > 0
+    enabledTimeframes !== undefined
       ? enabledTimeframes
       : TIMEFRAME_ORDER.filter((tf) => Boolean(timeframes[tf]));
 
@@ -1379,6 +1456,1246 @@ export function formatTradeCombinedStatus(trade: Pick<RecordedTrade, 'setupValid
   const outcomeLabel = trade.outcome || 'Open';
   return `${validityLabel} · ${outcomeLabel}`;
 }
+
+export const SCENARIO_GRADE_ORDER = SCENARIO_GRADE_OPTIONS;
+
+function getGradeSortRank(grade?: string): number {
+  const idx = (SCENARIO_GRADE_ORDER as ReadonlyArray<string>).indexOf((grade || '').trim());
+  return idx === -1 ? 999 : idx;
+}
+
+function getScenarioLabelNumber(label?: string, fallbackIdx = 0): number {
+  if (!label) return fallbackIdx + 1;
+  const match = label.match(/(\d+)/);
+  if (match) {
+    const n = parseInt(match[1], 10);
+    if (Number.isFinite(n)) return n;
+  }
+  return fallbackIdx + 1000;
+}
+
+/**
+ * Returns a new sorted array of scenarios according to sortMode without mutating IDs or scenario numbers.
+ */
+export function sortScenariosByPreference<T extends PlannedScenario>(
+  scenarios: ReadonlyArray<T>,
+  sortMode: ScenarioSortMode = 'number'
+): T[] {
+  const indexed = scenarios.map((sc, idx) => ({ sc, idx }));
+  indexed.sort((a, b) => {
+    if (sortMode === 'grade_desc') {
+      const rankA = getGradeSortRank(a.sc.grade);
+      const rankB = getGradeSortRank(b.sc.grade);
+      if (rankA !== rankB) return rankA - rankB;
+    }
+    const numA = getScenarioLabelNumber(a.sc.label, a.idx);
+    const numB = getScenarioLabelNumber(b.sc.label, b.idx);
+    if (numA !== numB) return numA - numB;
+    return a.idx - b.idx;
+  });
+  return indexed.map((item) => item.sc);
+}
+
+/**
+ * Derives timeframe overall bias from Swing, Internal, and Fractal structure inputs under Auto mode.
+ * Returns 'Bullish' or 'Bearish' ONLY when all 3 have matching directional bias AND confirmation === 'Confirmed'.
+ * Otherwise returns '' so divergence or Waiting clears confirmed auto-alignment cleanly.
+ */
+export function deriveAutoOverallBiasFromStructure(
+  tfData?: TimeframeData | null
+): 'Bullish' | 'Bearish' | '' {
+  if (!tfData) return '';
+  const swing = normalizeStructureDirectionAndConfirmation(
+    tfData.swing?.direction,
+    tfData.swing?.confirmation
+  );
+  const internal = normalizeStructureDirectionAndConfirmation(
+    tfData.internal?.direction,
+    tfData.internal?.confirmation
+  );
+  const fractal = normalizeStructureDirectionAndConfirmation(
+    tfData.fractal?.direction,
+    tfData.fractal?.confirmation
+  );
+
+  if (
+    swing.confirmation !== 'Confirmed' ||
+    internal.confirmation !== 'Confirmed' ||
+    fractal.confirmation !== 'Confirmed'
+  ) {
+    return '';
+  }
+
+  if (
+    swing.direction === 'Bullish' &&
+    internal.direction === 'Bullish' &&
+    fractal.direction === 'Bullish'
+  ) {
+    return 'Bullish';
+  }
+
+  if (
+    swing.direction === 'Bearish' &&
+    internal.direction === 'Bearish' &&
+    fractal.direction === 'Bearish'
+  ) {
+    return 'Bearish';
+  }
+
+  return '';
+}
+
+export function isConflictCopyReport(report?: Partial<SavedReport> | null): boolean {
+  if (!report) return false;
+  if (report.id && report.id.startsWith('rep_conflict_')) return true;
+  if (report.title && /\(Local Conflict Copy\)\s*$/i.test(report.title)) return true;
+  return false;
+}
+
+export function getPreviousCalendarDate(dateStr: string): string {
+  const match = (dateStr || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return '';
+  const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0));
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+export function getNextCalendarDate(dateStr: string): string {
+  const match = (dateStr || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return '';
+  const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0));
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
+export function getIsoWeekKeyFromDate(dateStr: string): string {
+  const match = (dateStr || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return '';
+  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0));
+  const dayNum = date.getUTCDay() || 7;
+  date.setUTCDate(date.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((date.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${date.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export function getWeekDatesFromKey(weekKey: string): { start: string; end: string; dates: string[] } {
+  const match = (weekKey || '').trim().match(/^(\d{4})-W(\d{2})$/);
+  if (!match) {
+    return { start: '', end: '', dates: [] };
+  }
+  const year = Number(match[1]);
+  const week = Number(match[2]);
+  const jan4 = new Date(Date.UTC(year, 0, 4, 12, 0, 0));
+  const jan4Day = jan4.getUTCDay() || 7;
+  const mondayWeek1 = new Date(jan4.getTime() - (jan4Day - 1) * 86400000);
+  const targetMonday = new Date(mondayWeek1.getTime() + (week - 1) * 7 * 86400000);
+  const dates: string[] = [];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(targetMonday.getTime() + i * 86400000);
+    dates.push(d.toISOString().slice(0, 10));
+  }
+  return {
+    start: dates[0],
+    end: dates[6],
+    dates,
+  };
+}
+
+export function getReportDateKeyInTimezone(
+  report: Pick<SavedReport, 'date' | 'createdAt' | 'timezone'>,
+  targetTimezone?: string
+): string {
+  const rawDate = (report.date || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+    // If report has exact timestamp & differs only across timezone boundaries and targetTimezone differs from report.timezone,
+    // use explicit report.date when set intentionally by the analyst (prevents shifting dated journal days unexpectedly),
+    // and fall back to createdAt in targetTimezone only when date is missing.
+    return rawDate;
+  }
+  if (typeof report.createdAt === 'number' && Number.isFinite(report.createdAt)) {
+    return formatDateInTimezone(new Date(report.createdAt), targetTimezone || report.timezone);
+  }
+  return '';
+}
+
+export function computeSelectedDaySummary(params: {
+  dateKey: string;
+  reports: SavedReport[];
+  timezone?: string;
+  dayMeta?: DailyDayMeta | null;
+}): SelectedDaySummaryMetrics {
+  const { dateKey, reports, timezone, dayMeta } = params;
+  const dayReports = (reports || []).filter((r) => {
+    if (!r || !r.id || r.id === 'active_draft' || r.id === 'draft') return false;
+    if (isConflictCopyReport(r)) return false;
+    return getReportDateKeyInTimezone(r, timezone) === dateKey;
+  });
+
+  let scenariosCreatedCount = 0;
+  const executedScenarioIds = new Set<string>();
+  const includedReportIds = new Set<string>();
+  const tradesByIdForEntryDate = new Map<string, RecordedTrade>();
+  const tradesByIdForCloseDate = new Map<string, RecordedTrade>();
+
+  for (const rep of dayReports) {
+    includedReportIds.add(rep.id);
+    scenariosCreatedCount += (rep.scenarios || []).length;
+  }
+
+  for (const rep of reports || []) {
+    if (!rep || !rep.id || rep.id === 'active_draft' || rep.id === 'draft') continue;
+    if (isConflictCopyReport(rep)) continue;
+    const repDate = getReportDateKeyInTimezone(rep, timezone);
+    for (const tr of rep.trades || []) {
+      if (!tr || !tr.id) continue;
+      const entryDate = (tr.date || '').trim() || repDate;
+      if (entryDate === dateKey) {
+        const existing = tradesByIdForEntryDate.get(tr.id);
+        if (!existing || (tr.updatedAt || 0) >= (existing.updatedAt || 0)) {
+          tradesByIdForEntryDate.set(tr.id, tr);
+        }
+        includedReportIds.add(rep.id);
+        if (tr.scenarioId) {
+          executedScenarioIds.add(tr.scenarioId);
+        }
+      }
+      const closeDate = (tr.closedDate || tr.date || '').trim() || repDate;
+      if (closeDate === dateKey) {
+        const existingClosed = tradesByIdForCloseDate.get(tr.id);
+        if (!existingClosed || (tr.updatedAt || 0) >= (existingClosed.updatedAt || 0)) {
+          tradesByIdForCloseDate.set(tr.id, tr);
+        }
+      }
+    }
+  }
+
+  const outcomes = { win: 0, loss: 0, breakeven: 0, open: 0 };
+  for (const tr of tradesByIdForEntryDate.values()) {
+    if (tr.outcome === 'Win') outcomes.win++;
+    else if (tr.outcome === 'Loss') outcomes.loss++;
+    else if (tr.outcome === 'Break-even') outcomes.breakeven++;
+    else outcomes.open++;
+  }
+
+  const realizedPnlByCurrency: Record<string, DayCurrencyPnlSummary> = {};
+  for (const tr of tradesByIdForCloseDate.values()) {
+    const num = parseLocaleDecimal(tr.realizedPnl);
+    const cur = (tr.pnlCurrency || '').trim().toUpperCase();
+    if (num !== null && cur) {
+      if (!realizedPnlByCurrency[cur]) {
+        realizedPnlByCurrency[cur] = {
+          currency: cur,
+          total: 0,
+          tradeCount: 0,
+          includesManualDaily: false,
+        };
+      }
+      realizedPnlByCurrency[cur].total = Number((realizedPnlByCurrency[cur].total + num).toFixed(4));
+      realizedPnlByCurrency[cur].tradeCount++;
+    }
+  }
+
+  // Optional manual daily total: add only when currency has no trade-level verified entries (never double-count)
+  const manualNum = parseLocaleDecimal(dayMeta?.manualDailyPnl);
+  const manualCur = (dayMeta?.manualPnlCurrency || '').trim().toUpperCase();
+  if (manualNum !== null && manualCur) {
+    if (!realizedPnlByCurrency[manualCur]) {
+      realizedPnlByCurrency[manualCur] = {
+        currency: manualCur,
+        total: Number(manualNum.toFixed(4)),
+        tradeCount: 0,
+        includesManualDaily: true,
+        manualAmount: Number(manualNum.toFixed(4)),
+      };
+    }
+  }
+
+  const currencyKeys = Object.keys(realizedPnlByCurrency);
+  return {
+    dateKey,
+    analysisReportsCount: dayReports.length,
+    scenariosCreatedCount,
+    executedScenariosCount: executedScenarioIds.size,
+    executedScenarioIds: Array.from(executedScenarioIds),
+    tradesTakenCount: tradesByIdForEntryDate.size,
+    includedReportIds: Array.from(includedReportIds),
+    includedTradeIds: Array.from(tradesByIdForEntryDate.keys()),
+    outcomes,
+    realizedPnlByCurrency,
+    hasMixedCurrencies: currencyKeys.length > 1,
+    hasVerifiedRealizedPnl: currencyKeys.length > 0,
+    manualDailyPnl: dayMeta?.manualDailyPnl,
+    manualPnlCurrency: dayMeta?.manualPnlCurrency,
+    overallNote: (dayMeta?.overallNote || '').trim(),
+  };
+}
+
+export function computeWeeklySummaryMetrics(params: {
+  weekKey: string;
+  reports: SavedReport[];
+  timezone?: string;
+  dayMetas?: DailyDayMeta[];
+}): SelectedDaySummaryMetrics {
+  const { weekKey, reports, timezone, dayMetas = [] } = params;
+  const { dates } = getWeekDatesFromKey(weekKey);
+  const dateSet = new Set(dates);
+
+  const weekReports = (reports || []).filter((r) => {
+    if (!r || !r.id || r.id === 'active_draft' || r.id === 'draft') return false;
+    if (isConflictCopyReport(r)) return false;
+    return dateSet.has(getReportDateKeyInTimezone(r, timezone));
+  });
+
+  let scenariosCreatedCount = 0;
+  const executedScenarioIds = new Set<string>();
+  const includedReportIds = new Set<string>();
+  const tradesByIdEntry = new Map<string, RecordedTrade>();
+  const tradesByIdClose = new Map<string, RecordedTrade>();
+
+  for (const rep of weekReports) {
+    includedReportIds.add(rep.id);
+    scenariosCreatedCount += (rep.scenarios || []).length;
+  }
+
+  for (const rep of reports || []) {
+    if (!rep || !rep.id || rep.id === 'active_draft' || rep.id === 'draft') continue;
+    if (isConflictCopyReport(rep)) continue;
+    const repDate = getReportDateKeyInTimezone(rep, timezone);
+    for (const tr of rep.trades || []) {
+      if (!tr || !tr.id) continue;
+      const entryDate = (tr.date || '').trim() || repDate;
+      if (dateSet.has(entryDate)) {
+        const existing = tradesByIdEntry.get(tr.id);
+        if (!existing || (tr.updatedAt || 0) >= (existing.updatedAt || 0)) {
+          tradesByIdEntry.set(tr.id, tr);
+        }
+        includedReportIds.add(rep.id);
+        if (tr.scenarioId) executedScenarioIds.add(tr.scenarioId);
+      }
+      const closeDate = (tr.closedDate || tr.date || '').trim() || repDate;
+      if (dateSet.has(closeDate)) {
+        const existingClose = tradesByIdClose.get(tr.id);
+        if (!existingClose || (tr.updatedAt || 0) >= (existingClose.updatedAt || 0)) {
+          tradesByIdClose.set(tr.id, tr);
+        }
+      }
+    }
+  }
+
+  const outcomes = { win: 0, loss: 0, breakeven: 0, open: 0 };
+  for (const tr of tradesByIdEntry.values()) {
+    if (tr.outcome === 'Win') outcomes.win++;
+    else if (tr.outcome === 'Loss') outcomes.loss++;
+    else if (tr.outcome === 'Break-even') outcomes.breakeven++;
+    else outcomes.open++;
+  }
+
+  const realizedPnlByCurrency: Record<string, DayCurrencyPnlSummary> = {};
+  const tradeDaysWithCurrency = new Set<string>();
+  for (const tr of tradesByIdClose.values()) {
+    const num = parseLocaleDecimal(tr.realizedPnl);
+    const cur = (tr.pnlCurrency || '').trim().toUpperCase();
+    const closeDate = (tr.closedDate || tr.date || '').trim();
+    if (num !== null && cur) {
+      tradeDaysWithCurrency.add(`${closeDate}::${cur}`);
+      if (!realizedPnlByCurrency[cur]) {
+        realizedPnlByCurrency[cur] = { currency: cur, total: 0, tradeCount: 0, includesManualDaily: false };
+      }
+      realizedPnlByCurrency[cur].total = Number((realizedPnlByCurrency[cur].total + num).toFixed(4));
+      realizedPnlByCurrency[cur].tradeCount++;
+    }
+  }
+
+  for (const meta of dayMetas) {
+    if (!dateSet.has(meta.date)) continue;
+    const manualNum = parseLocaleDecimal(meta.manualDailyPnl);
+    const manualCur = (meta.manualPnlCurrency || '').trim().toUpperCase();
+    if (manualNum !== null && manualCur && !tradeDaysWithCurrency.has(`${meta.date}::${manualCur}`)) {
+      if (!realizedPnlByCurrency[manualCur]) {
+        realizedPnlByCurrency[manualCur] = { currency: manualCur, total: 0, tradeCount: 0, includesManualDaily: true };
+      }
+      realizedPnlByCurrency[manualCur].total = Number((realizedPnlByCurrency[manualCur].total + manualNum).toFixed(4));
+      realizedPnlByCurrency[manualCur].includesManualDaily = true;
+      realizedPnlByCurrency[manualCur].manualAmount = Number(((realizedPnlByCurrency[manualCur].manualAmount || 0) + manualNum).toFixed(4));
+    }
+  }
+
+  const currencyKeys = Object.keys(realizedPnlByCurrency);
+  return {
+    dateKey: weekKey,
+    analysisReportsCount: weekReports.length,
+    scenariosCreatedCount,
+    executedScenariosCount: executedScenarioIds.size,
+    executedScenarioIds: Array.from(executedScenarioIds),
+    tradesTakenCount: tradesByIdEntry.size,
+    includedReportIds: Array.from(includedReportIds),
+    includedTradeIds: Array.from(tradesByIdEntry.keys()),
+    outcomes,
+    realizedPnlByCurrency,
+    hasMixedCurrencies: currencyKeys.length > 1,
+    hasVerifiedRealizedPnl: currencyKeys.length > 0,
+    overallNote: '',
+  };
+}
+
+export function buildReviewedItemsSnapshotFromReports(
+  reports: SavedReport[],
+  reportIds: string[]
+) {
+  const idSet = new Set(reportIds);
+  return reports
+    .filter((r) => idSet.has(r.id))
+    .map((r) => {
+      let validCount = 0;
+      let invalidCount = 0;
+      for (const sc of r.scenarios || []) {
+        const meta = normalizeScenarioMeta(sc);
+        if (meta.validity === 'Valid') validCount++;
+        else if (meta.validity === 'Invalid') invalidCount++;
+      }
+      return {
+        reportId: r.id,
+        reportRevision: r.revision,
+        reportUpdatedAt: r.updatedAt,
+        title: r.title || `${r.pair} Analysis`,
+        pair: r.pair,
+        date: r.date,
+        scenariosCount: (r.scenarios || []).length,
+        validCount,
+        invalidCount,
+        tradesCount: (r.trades || []).length,
+      };
+    });
+}
+
+export function formatGrammarCount(count: number, singular: string, plural: string): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+export function getMonthKeyFromDate(dateStr: string): string {
+  const match = (dateStr || '').trim().match(/^(\d{4})-(\d{2})-\d{2}$/);
+  return match ? `${match[1]}-${match[2]}` : '';
+}
+
+export function getMonthDates(monthKey: string): {
+  monthKey: string;
+  year: number;
+  month: number;
+  start: string;
+  end: string;
+  dates: string[];
+  label: string;
+} {
+  const match = (monthKey || '').trim().match(/^(\d{4})-(\d{2})$/);
+  if (!match) {
+    return { monthKey: '', year: 0, month: 0, start: '', end: '', dates: [], label: monthKey || '' };
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]); // 1-12
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const dates: string[] = [];
+  for (let d = 1; d <= daysInMonth; d++) {
+    dates.push(`${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+  }
+  const monthNames = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+  ];
+  const label = `${monthNames[month - 1] || match[2]} ${year}`;
+  return {
+    monthKey: `${year}-${String(month).padStart(2, '0')}`,
+    year,
+    month,
+    start: dates[0] || '',
+    end: dates[dates.length - 1] || '',
+    dates,
+    label,
+  };
+}
+
+export function getWeeksTouchingMonth(monthKey: string): string[] {
+  const { dates } = getMonthDates(monthKey);
+  const seen = new Set<string>();
+  const weeks: string[] = [];
+  for (const d of dates) {
+    const wk = getIsoWeekKeyFromDate(d);
+    if (wk && !seen.has(wk)) {
+      seen.add(wk);
+      weeks.push(wk);
+    }
+  }
+  return weeks;
+}
+
+export function getWeekDatesContaining(dateStr: string): string[] {
+  const wk = getIsoWeekKeyFromDate(dateStr);
+  return wk ? getWeekDatesFromKey(wk).dates : [];
+}
+
+export function getMonthGridDays(monthKey: string): Array<{ dateKey: string; inMonth: boolean }> {
+  const { year, month, dates } = getMonthDates(monthKey);
+  if (!year || !month || dates.length === 0) return [];
+  const firstDay = new Date(Date.UTC(year, month - 1, 1, 12, 0, 0));
+  // Monday-first grid (0 = Monday .. 6 = Sunday)
+  const mondayFirstIdx = (firstDay.getUTCDay() + 6) % 7;
+  const cells: Array<{ dateKey: string; inMonth: boolean }> = [];
+
+  for (let i = mondayFirstIdx; i > 0; i--) {
+    const d = new Date(firstDay.getTime() - i * 86400000);
+    cells.push({ dateKey: d.toISOString().slice(0, 10), inMonth: false });
+  }
+  for (const dk of dates) {
+    cells.push({ dateKey: dk, inMonth: true });
+  }
+  while (cells.length % 7 !== 0) {
+    const last = cells[cells.length - 1].dateKey;
+    cells.push({ dateKey: getNextCalendarDate(last), inMonth: false });
+  }
+  return cells;
+}
+
+export function computeMonthlySummaryMetrics(params: {
+  monthKey: string;
+  reports: SavedReport[];
+  timezone?: string;
+  dayMetas?: DailyDayMeta[];
+}): SelectedDaySummaryMetrics {
+  const { monthKey, reports, timezone, dayMetas = [] } = params;
+  const { dates } = getMonthDates(monthKey);
+  const dateSet = new Set(dates);
+
+  const monthReports = (reports || []).filter((r) => {
+    if (!r || !r.id || r.id === 'active_draft' || r.id === 'draft') return false;
+    if (isConflictCopyReport(r)) return false;
+    return dateSet.has(getReportDateKeyInTimezone(r, timezone));
+  });
+
+  let scenariosCreatedCount = 0;
+  const executedScenarioIds = new Set<string>();
+  const includedReportIds = new Set<string>();
+  const tradesByIdEntry = new Map<string, RecordedTrade>();
+  const tradesByIdClose = new Map<string, RecordedTrade>();
+
+  for (const rep of monthReports) {
+    includedReportIds.add(rep.id);
+    scenariosCreatedCount += (rep.scenarios || []).length;
+  }
+
+  for (const rep of reports || []) {
+    if (!rep || !rep.id || rep.id === 'active_draft' || rep.id === 'draft') continue;
+    if (isConflictCopyReport(rep)) continue;
+    const repDate = getReportDateKeyInTimezone(rep, timezone);
+    for (const tr of rep.trades || []) {
+      if (!tr || !tr.id) continue;
+      const entryDate = (tr.date || '').trim() || repDate;
+      if (dateSet.has(entryDate)) {
+        const existing = tradesByIdEntry.get(tr.id);
+        if (!existing || (tr.updatedAt || 0) >= (existing.updatedAt || 0)) {
+          tradesByIdEntry.set(tr.id, tr);
+        }
+        includedReportIds.add(rep.id);
+        if (tr.scenarioId) executedScenarioIds.add(tr.scenarioId);
+      }
+      const closeDate = (tr.closedDate || tr.date || '').trim() || repDate;
+      if (dateSet.has(closeDate)) {
+        const existingClose = tradesByIdClose.get(tr.id);
+        if (!existingClose || (tr.updatedAt || 0) >= (existingClose.updatedAt || 0)) {
+          tradesByIdClose.set(tr.id, tr);
+        }
+      }
+    }
+  }
+
+  const outcomes = { win: 0, loss: 0, breakeven: 0, open: 0 };
+  for (const tr of tradesByIdEntry.values()) {
+    if (tr.outcome === 'Win') outcomes.win++;
+    else if (tr.outcome === 'Loss') outcomes.loss++;
+    else if (tr.outcome === 'Break-even') outcomes.breakeven++;
+    else outcomes.open++;
+  }
+
+  const realizedPnlByCurrency: Record<string, DayCurrencyPnlSummary> = {};
+  const tradeDaysWithCurrency = new Set<string>();
+  for (const tr of tradesByIdClose.values()) {
+    const num = parseLocaleDecimal(tr.realizedPnl);
+    const cur = (tr.pnlCurrency || '').trim().toUpperCase();
+    const closeDate = (tr.closedDate || tr.date || '').trim();
+    if (num !== null && cur) {
+      tradeDaysWithCurrency.add(`${closeDate}::${cur}`);
+      if (!realizedPnlByCurrency[cur]) {
+        realizedPnlByCurrency[cur] = { currency: cur, total: 0, tradeCount: 0, includesManualDaily: false };
+      }
+      realizedPnlByCurrency[cur].total = Number((realizedPnlByCurrency[cur].total + num).toFixed(4));
+      realizedPnlByCurrency[cur].tradeCount++;
+    }
+  }
+
+  for (const meta of dayMetas) {
+    if (!dateSet.has(meta.date)) continue;
+    const manualNum = parseLocaleDecimal(meta.manualDailyPnl);
+    const manualCur = (meta.manualPnlCurrency || '').trim().toUpperCase();
+    if (manualNum !== null && manualCur && !tradeDaysWithCurrency.has(`${meta.date}::${manualCur}`)) {
+      if (!realizedPnlByCurrency[manualCur]) {
+        realizedPnlByCurrency[manualCur] = { currency: manualCur, total: 0, tradeCount: 0, includesManualDaily: true };
+      }
+      realizedPnlByCurrency[manualCur].total = Number((realizedPnlByCurrency[manualCur].total + manualNum).toFixed(4));
+      realizedPnlByCurrency[manualCur].includesManualDaily = true;
+      realizedPnlByCurrency[manualCur].manualAmount = Number(
+        ((realizedPnlByCurrency[manualCur].manualAmount || 0) + manualNum).toFixed(4)
+      );
+    }
+  }
+
+  const currencyKeys = Object.keys(realizedPnlByCurrency);
+  return {
+    dateKey: monthKey,
+    analysisReportsCount: monthReports.length,
+    scenariosCreatedCount,
+    executedScenariosCount: executedScenarioIds.size,
+    executedScenarioIds: Array.from(executedScenarioIds),
+    tradesTakenCount: tradesByIdEntry.size,
+    includedReportIds: Array.from(includedReportIds),
+    includedTradeIds: Array.from(tradesByIdEntry.keys()),
+    outcomes,
+    realizedPnlByCurrency,
+    hasMixedCurrencies: currencyKeys.length > 1,
+    hasVerifiedRealizedPnl: currencyKeys.length > 0,
+    overallNote: '',
+  };
+}
+
+export interface CalendarDayCountMetrics {
+  dateKey: string;
+  analysisCount: number;
+  tradeCount: number;
+  scenarioCount: number;
+}
+
+/**
+ * Computes deduplicated daily counts across non-conflict reports for calendar cells:
+ * - Analysis count uses report analysis date (`getReportDateKeyInTimezone`), never edit timestamp.
+ * - Trade count deduplicates trades globally by `trade.id` (newest revision wins) and assigns
+ *   each unique trade strictly by its actual execution entry date (`trade.date || reportDate`).
+ * - Scenario count counts non-conflict planned scenarios on that report date (deduped by scenario.id when present).
+ */
+export function getCalendarDayMetricsMap(params: {
+  reports: SavedReport[];
+  timezone?: string;
+}): Map<string, CalendarDayCountMetrics> {
+  const { reports, timezone } = params;
+  const map = new Map<string, CalendarDayCountMetrics>();
+  const uniqueTradesById = new Map<string, { trade: RecordedTrade; fallbackDate: string }>();
+  const uniqueScenarioIds = new Set<string>();
+
+  const ensureCell = (dk: string): CalendarDayCountMetrics => {
+    let cell = map.get(dk);
+    if (!cell) {
+      cell = { dateKey: dk, analysisCount: 0, tradeCount: 0, scenarioCount: 0 };
+      map.set(dk, cell);
+    }
+    return cell;
+  };
+
+  for (const rep of reports || []) {
+    if (!rep || !rep.id || rep.id === 'active_draft' || rep.id === 'draft') continue;
+    if (isConflictCopyReport(rep)) continue;
+
+    const repDate = getReportDateKeyInTimezone(rep, timezone);
+    if (repDate) {
+      const cell = ensureCell(repDate);
+      cell.analysisCount += 1;
+
+      for (const sc of rep.scenarios || []) {
+        if (!sc) continue;
+        if (sc.id) {
+          if (uniqueScenarioIds.has(sc.id)) continue;
+          uniqueScenarioIds.add(sc.id);
+        }
+        cell.scenarioCount += 1;
+      }
+    }
+
+    for (const tr of rep.trades || []) {
+      if (!tr || !tr.id) continue;
+      const existing = uniqueTradesById.get(tr.id);
+      if (!existing || (tr.updatedAt || 0) >= (existing.trade.updatedAt || 0)) {
+        uniqueTradesById.set(tr.id, { trade: tr, fallbackDate: repDate });
+      }
+    }
+  }
+
+  for (const { trade, fallbackDate } of uniqueTradesById.values()) {
+    const entryDate = (trade.date || '').trim() || fallbackDate;
+    if (!entryDate) continue;
+    const cell = ensureCell(entryDate);
+    cell.tradeCount += 1;
+  }
+
+  return map;
+}
+
+/**
+ * Checks whether a single timeframe has reached confirmed directional alignment,
+ * honoring Auto vs Manual mode and never treating Waiting, Incomplete, Neutral, or Not sure as confirmed.
+ */
+export function isSingleTimeframeConfirmedAligned(
+  tfData?: TimeframeData | null
+): {
+  aligned: boolean;
+  bias: 'Bullish' | 'Bearish' | null;
+} {
+  if (!tfData) return { aligned: false, bias: null };
+  const mode: 'auto' | 'manual' = tfData.biasMode === 'auto' ? 'auto' : 'manual';
+
+  const swing = normalizeStructureDirectionAndConfirmation(tfData.swing?.direction, tfData.swing?.confirmation);
+  const internal = normalizeStructureDirectionAndConfirmation(tfData.internal?.direction, tfData.internal?.confirmation);
+  const fractal = normalizeStructureDirectionAndConfirmation(tfData.fractal?.direction, tfData.fractal?.confirmation);
+
+  if (
+    swing.confirmation === 'Waiting' ||
+    internal.confirmation === 'Waiting' ||
+    fractal.confirmation === 'Waiting'
+  ) {
+    return { aligned: false, bias: null };
+  }
+
+  if (mode === 'auto') {
+    const autoDir = deriveAutoOverallBiasFromStructure(tfData);
+    if ((autoDir === 'Bullish' || autoDir === 'Bearish') && tfData.overallBias === autoDir) {
+      return { aligned: true, bias: autoDir };
+    }
+    return { aligned: false, bias: null };
+  }
+
+  if (tfData.overallBias === 'Bullish' || tfData.overallBias === 'Bearish') {
+    return { aligned: true, bias: tfData.overallBias };
+  }
+  return { aligned: false, bias: null };
+}
+
+// ============================================================================
+// Daily Discipline Process Goals Engine (Non-Punitive, Timezone-Aware)
+// ============================================================================
+
+export type DailyDisciplineStatus = 'Completed' | 'In progress' | 'Not started' | 'Rest day' | 'Disabled';
+
+export interface DailyDisciplineCompletedAssessmentItem {
+  reportId: string;
+  reportTitle: string;
+  pair: string;
+  reportDateKey: string;
+  finalReviewId: string;
+  completedAt: number;
+  completedDateKey: string;
+  isLateCompletion: boolean;
+}
+
+export interface DailyDisciplineDayResult {
+  dateKey: string;
+  timezone: string;
+  isFuture: boolean;
+  isGoalEnabled: boolean;
+  isActiveDay: boolean;
+  analysesCompleted: number;
+  analysisTarget: number;
+  closingAssessmentsCompleted: number;
+  closingAssessmentTarget: number;
+  status: DailyDisciplineStatus;
+  eligibleReportIds: string[];
+  pendingAssessmentReportIds: string[];
+  completedReportIds: string[];
+  completedAssessments: DailyDisciplineCompletedAssessmentItem[];
+  hasLateCompletion: boolean;
+}
+
+export interface DailyDisciplinePeriodSummary {
+  periodKey: string;
+  activeDaysElapsed: number;
+  completedDays: number;
+  inProgressDays: number;
+  notStartedDays: number;
+  restDays: number;
+  totalAnalysesCompleted: number;
+  totalClosingAssessmentsCompleted: number;
+  lateCompletionsCount: number;
+  completionRatePct: number;
+  days: DailyDisciplineDayResult[];
+}
+
+export interface DailyDisciplineRangeStats {
+  todayDateKey: string;
+  selectedDay: DailyDisciplineDayResult;
+  weekly: DailyDisciplinePeriodSummary;
+  monthly: DailyDisciplinePeriodSummary;
+  currentStreakDays: number;
+}
+
+export function isIndividualAssessmentCompleted(assessment?: IndividualReportAssessment | null): boolean {
+  if (!assessment) return false;
+  if (assessment.processAssessment && assessment.processAssessment !== 'Not assessed') return true;
+  if (assessment.executionAssessment && assessment.executionAssessment !== 'Not assessed') return true;
+  if (
+    assessment.whatDoneWell?.trim() ||
+    assessment.whatNeedsImprovement?.trim() ||
+    assessment.lessonOrNote?.trim()
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function getWeekdayNumberForDateKey(dateKey: string): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return 1;
+  const d = new Date(`${dateKey}T12:00:00Z`);
+  return Number.isNaN(d.getTime()) ? 1 : d.getUTCDay();
+}
+
+export function isDateKeyActiveUnderGoal(
+  dateKey: string,
+  goal: Pick<DailyDisciplineGoalsConfig, 'enabled' | 'activeDaysMode' | 'activeWeekdays'>
+): boolean {
+  if (!goal.enabled) return false;
+  if (goal.activeDaysMode === 'every_day') return true;
+  const weekday = getWeekdayNumberForDateKey(dateKey);
+  return Array.isArray(goal.activeWeekdays) && goal.activeWeekdays.includes(weekday);
+}
+
+/**
+ * Resolves the active goal rule for a given calendar date using timestamped effectiveDate history
+ * so future target updates never silently rewrite historical completion status.
+ */
+export function getEffectiveDailyGoalForDate(
+  dateKey: string,
+  currentConfig?: DailyDisciplineGoalsConfig | null,
+  history?: DailyDisciplineTargetHistoryEntry[] | null
+): DailyDisciplineGoalsConfig {
+  const normalizedCurrent = normalizeDailyDisciplineGoalsConfig(currentConfig);
+  const sortedHistory = normalizeDailyDisciplineTargetHistory(history);
+  if (sortedHistory.length === 0) {
+    return normalizedCurrent;
+  }
+  let matched: DailyDisciplineTargetHistoryEntry | null = null;
+  for (const entry of sortedHistory) {
+    if (entry.effectiveDate <= dateKey) {
+      matched = entry;
+    } else {
+      break;
+    }
+  }
+  if (!matched) {
+    // Date precedes first recorded rule -> preserve earliest known historical target
+    const first = sortedHistory[0];
+    return {
+      ...normalizedCurrent,
+      enabled: first.enabled,
+      analysisTargetPerDay: first.analysisTargetPerDay,
+      closingAssessmentTargetPerDay: first.closingAssessmentTargetPerDay,
+      activeDaysMode: first.activeDaysMode,
+      activeWeekdays: [...first.activeWeekdays],
+    };
+  }
+  return {
+    ...normalizedCurrent,
+    enabled: matched.enabled,
+    analysisTargetPerDay: matched.analysisTargetPerDay,
+    closingAssessmentTargetPerDay: matched.closingAssessmentTargetPerDay,
+    activeDaysMode: matched.activeDaysMode,
+    activeWeekdays: [...matched.activeWeekdays],
+  };
+}
+
+/**
+ * Updates Daily Discipline goal configuration and appends/updates an effective-date snapshot
+ * when targets, enabled state, or active weekdays change, preserving earlier days' history.
+ */
+export function updateDailyDisciplineGoalWithHistory(params: {
+  previousConfig?: DailyDisciplineGoalsConfig | null;
+  previousHistory?: DailyDisciplineTargetHistoryEntry[] | null;
+  nextConfig: Partial<DailyDisciplineGoalsConfig>;
+  effectiveDateKey: string;
+  now?: number;
+}): {
+  dailyDiscipline: DailyDisciplineGoalsConfig;
+  dailyDisciplineTargetHistory: DailyDisciplineTargetHistoryEntry[];
+} {
+  const {
+    previousConfig,
+    previousHistory,
+    nextConfig,
+    effectiveDateKey,
+    now = Date.now(),
+  } = params;
+  const prevNorm = normalizeDailyDisciplineGoalsConfig(previousConfig);
+  const nextNorm = normalizeDailyDisciplineGoalsConfig({ ...prevNorm, ...nextConfig });
+  let nextHistory = normalizeDailyDisciplineTargetHistory(previousHistory);
+
+  const ruleChanged =
+    prevNorm.enabled !== nextNorm.enabled ||
+    prevNorm.analysisTargetPerDay !== nextNorm.analysisTargetPerDay ||
+    prevNorm.closingAssessmentTargetPerDay !== nextNorm.closingAssessmentTargetPerDay ||
+    prevNorm.activeDaysMode !== nextNorm.activeDaysMode ||
+    JSON.stringify(prevNorm.activeWeekdays) !== JSON.stringify(nextNorm.activeWeekdays);
+
+  if (ruleChanged) {
+    // Seed a baseline entry before effectiveDateKey if history was empty so prior days retain prevNorm
+    if (nextHistory.length === 0) {
+      nextHistory.push({
+        id: 'dd_hist_baseline',
+        effectiveDate: '2000-01-01',
+        enabled: prevNorm.enabled,
+        analysisTargetPerDay: prevNorm.analysisTargetPerDay,
+        closingAssessmentTargetPerDay: prevNorm.closingAssessmentTargetPerDay,
+        activeDaysMode: prevNorm.activeDaysMode,
+        activeWeekdays: [...prevNorm.activeWeekdays],
+        recordedAt: now - 1,
+      });
+    }
+    nextHistory.push({
+      id: `dd_hist_${effectiveDateKey}`,
+      effectiveDate: effectiveDateKey,
+      enabled: nextNorm.enabled,
+      analysisTargetPerDay: nextNorm.analysisTargetPerDay,
+      closingAssessmentTargetPerDay: nextNorm.closingAssessmentTargetPerDay,
+      activeDaysMode: nextNorm.activeDaysMode,
+      activeWeekdays: [...nextNorm.activeWeekdays],
+      recordedAt: now,
+    });
+    nextHistory = normalizeDailyDisciplineTargetHistory(nextHistory);
+  }
+
+  return {
+    dailyDiscipline: nextNorm,
+    dailyDisciplineTargetHistory: nextHistory,
+  };
+}
+
+interface DailyDisciplineAssessmentIndex {
+  reportsByDate: Map<string, SavedReport[]>;
+  completedByReportDate: Map<string, Map<string, DailyDisciplineCompletedAssessmentItem>>;
+  completedByReportId: Map<string, DailyDisciplineCompletedAssessmentItem>;
+}
+
+function buildDailyDisciplineIndex(params: {
+  reports: SavedReport[];
+  finalReviews: FinalReviewSnapshot[];
+  timezone: string;
+}): DailyDisciplineAssessmentIndex {
+  const { reports, finalReviews, timezone } = params;
+
+  // 1. Deduplicate valid non-draft, non-conflict reports by canonical report.id
+  const validReportById = new Map<string, SavedReport>();
+  for (const r of reports || []) {
+    if (!r || !r.id || r.id === 'active_draft' || r.id === 'draft') continue;
+    if (isConflictCopyReport(r)) continue;
+    const existing = validReportById.get(r.id);
+    if (!existing || (r.updatedAt || 0) >= (existing.updatedAt || 0)) {
+      validReportById.set(r.id, r);
+    }
+  }
+
+  const reportsByDate = new Map<string, SavedReport[]>();
+  for (const rep of validReportById.values()) {
+    const dk = getReportDateKeyInTimezone(rep, timezone);
+    if (!dk) continue;
+    const list = reportsByDate.get(dk);
+    if (list) list.push(rep);
+    else reportsByDate.set(dk, [rep]);
+  }
+
+  // 2. Deduplicate genuinely completed individual assessments per reportId strictly from FinalReviewSnapshot[]
+  // Ignores ReviewAmendments and ignores untouched 'Not assessed' entries.
+  const completedByReportId = new Map<string, DailyDisciplineCompletedAssessmentItem>();
+
+  for (const snap of finalReviews || []) {
+    if (!snap || !snap.immutable) continue;
+    for (const assessment of snap.individualAssessments || []) {
+      if (!assessment || !assessment.reportId) continue;
+      if (!isIndividualAssessmentCompleted(assessment)) continue;
+
+      const linkedReport = validReportById.get(assessment.reportId);
+      const reportDateKey = linkedReport
+        ? getReportDateKeyInTimezone(linkedReport, timezone)
+        : /^\d{4}-\d{2}-\d{2}$/.test((assessment.date || '').trim())
+        ? assessment.date.trim()
+        : '';
+
+      if (!reportDateKey) continue;
+
+      const completedAt =
+        typeof assessment.assessedAt === 'number' && Number.isFinite(assessment.assessedAt)
+          ? assessment.assessedAt
+          : snap.finalizedAt || 0;
+      const completedDateKey =
+        completedAt > 0 ? formatDateInTimezone(new Date(completedAt), timezone) : reportDateKey;
+      const isLateCompletion = Boolean(
+        completedDateKey && reportDateKey && completedDateKey > reportDateKey
+      );
+
+      const candidate: DailyDisciplineCompletedAssessmentItem = {
+        reportId: assessment.reportId,
+        reportTitle: assessment.reportTitle || linkedReport?.title || `${linkedReport?.pair || assessment.pair || 'Trade'} Analysis`,
+        pair: assessment.pair || linkedReport?.pair || '',
+        reportDateKey,
+        finalReviewId: snap.id,
+        completedAt,
+        completedDateKey,
+        isLateCompletion,
+      };
+
+      const existing = completedByReportId.get(assessment.reportId);
+      if (!existing || candidate.completedAt >= existing.completedAt) {
+        completedByReportId.set(assessment.reportId, candidate);
+      }
+    }
+  }
+
+  const completedByReportDate = new Map<string, Map<string, DailyDisciplineCompletedAssessmentItem>>();
+  for (const item of completedByReportId.values()) {
+    let byRep = completedByReportDate.get(item.reportDateKey);
+    if (!byRep) {
+      byRep = new Map<string, DailyDisciplineCompletedAssessmentItem>();
+      completedByReportDate.set(item.reportDateKey, byRep);
+    }
+    byRep.set(item.reportId, item);
+  }
+
+  return {
+    reportsByDate,
+    completedByReportDate,
+    completedByReportId,
+  };
+}
+
+function evaluateDailyDisciplineDayFromIndex(params: {
+  dateKey: string;
+  todayDateKey: string;
+  timezone: string;
+  config: DailyDisciplineGoalsConfig;
+  history: DailyDisciplineTargetHistoryEntry[];
+  index: DailyDisciplineAssessmentIndex;
+}): DailyDisciplineDayResult {
+  const { dateKey, todayDateKey, timezone, config, history, index } = params;
+  const effectiveGoal = getEffectiveDailyGoalForDate(dateKey, config, history);
+  const isFuture = dateKey > todayDateKey;
+  const dayReports = index.reportsByDate.get(dateKey) || [];
+  const eligibleReportIds = dayReports.map((r) => r.id);
+
+  const dayCompletedMap = index.completedByReportDate.get(dateKey);
+  const completedAssessments = dayCompletedMap ? Array.from(dayCompletedMap.values()) : [];
+  const completedReportIds = completedAssessments.map((c) => c.reportId);
+  const completedSet = new Set(completedReportIds);
+  const pendingAssessmentReportIds = eligibleReportIds.filter((id) => !completedSet.has(id));
+
+  const analysesCompleted = eligibleReportIds.length;
+  const closingAssessmentsCompleted = completedAssessments.length;
+  const hasLateCompletion = completedAssessments.some((c) => c.isLateCompletion);
+
+  let status: DailyDisciplineStatus;
+  let isActiveDay = false;
+  if (!effectiveGoal.enabled) {
+    status = 'Disabled';
+  } else {
+    isActiveDay = isDateKeyActiveUnderGoal(dateKey, effectiveGoal);
+    if (!isActiveDay) {
+      status = 'Rest day';
+    } else if (
+      analysesCompleted >= effectiveGoal.analysisTargetPerDay &&
+      closingAssessmentsCompleted >= effectiveGoal.closingAssessmentTargetPerDay
+    ) {
+      status = 'Completed';
+    } else if (analysesCompleted > 0 || closingAssessmentsCompleted > 0) {
+      status = 'In progress';
+    } else {
+      status = 'Not started';
+    }
+  }
+
+  return {
+    dateKey,
+    timezone,
+    isFuture,
+    isGoalEnabled: effectiveGoal.enabled,
+    isActiveDay,
+    analysesCompleted,
+    analysisTarget: effectiveGoal.analysisTargetPerDay,
+    closingAssessmentsCompleted,
+    closingAssessmentTarget: effectiveGoal.closingAssessmentTargetPerDay,
+    status,
+    eligibleReportIds,
+    pendingAssessmentReportIds,
+    completedReportIds,
+    completedAssessments,
+    hasLateCompletion,
+  };
+}
+
+export function computeDailyDisciplineDayStatus(params: {
+  dateKey: string;
+  reports: SavedReport[];
+  finalReviews: FinalReviewSnapshot[];
+  featurePreferences?: Partial<AppFeaturePreferences> | null;
+  timezone?: string;
+  todayDateKey?: string;
+}): DailyDisciplineDayResult {
+  const tz = params.timezone || params.featurePreferences?.timezone || 'UTC';
+  const todayDateKey = params.todayDateKey || formatDateInTimezone(new Date(), tz);
+  const config = normalizeDailyDisciplineGoalsConfig(params.featurePreferences?.dailyDiscipline);
+  const history = normalizeDailyDisciplineTargetHistory(params.featurePreferences?.dailyDisciplineTargetHistory);
+  const index = buildDailyDisciplineIndex({
+    reports: params.reports,
+    finalReviews: params.finalReviews,
+    timezone: tz,
+  });
+
+  return evaluateDailyDisciplineDayFromIndex({
+    dateKey: params.dateKey,
+    todayDateKey,
+    timezone: tz,
+    config,
+    history,
+    index,
+  });
+}
+
+function summarizeDisciplinePeriod(
+  periodKey: string,
+  days: DailyDisciplineDayResult[]
+): DailyDisciplinePeriodSummary {
+  let activeDaysElapsed = 0;
+  let completedDays = 0;
+  let inProgressDays = 0;
+  let notStartedDays = 0;
+  let restDays = 0;
+  let totalAnalysesCompleted = 0;
+  let totalClosingAssessmentsCompleted = 0;
+  let lateCompletionsCount = 0;
+
+  for (const day of days) {
+    totalAnalysesCompleted += day.analysesCompleted;
+    totalClosingAssessmentsCompleted += day.closingAssessmentsCompleted;
+    lateCompletionsCount += day.completedAssessments.filter((c) => c.isLateCompletion).length;
+
+    if (day.status === 'Rest day') {
+      restDays++;
+      continue;
+    }
+    if (day.status === 'Disabled' || day.isFuture) {
+      continue;
+    }
+
+    activeDaysElapsed++;
+    if (day.status === 'Completed') completedDays++;
+    else if (day.status === 'In progress') inProgressDays++;
+    else if (day.status === 'Not started') notStartedDays++;
+  }
+
+  const completionRatePct =
+    activeDaysElapsed > 0 ? Math.round((completedDays / activeDaysElapsed) * 100) : 0;
+
+  return {
+    periodKey,
+    activeDaysElapsed,
+    completedDays,
+    inProgressDays,
+    notStartedDays,
+    restDays,
+    totalAnalysesCompleted,
+    totalClosingAssessmentsCompleted,
+    lateCompletionsCount,
+    completionRatePct,
+    days,
+  };
+}
+
+export function computeDailyDisciplineRangeStats(params: {
+  anchorDateKey: string;
+  reports: SavedReport[];
+  finalReviews: FinalReviewSnapshot[];
+  featurePreferences?: Partial<AppFeaturePreferences> | null;
+  timezone?: string;
+  todayDateKey?: string;
+}): DailyDisciplineRangeStats {
+  const tz = params.timezone || params.featurePreferences?.timezone || 'UTC';
+  const todayDateKey = params.todayDateKey || formatDateInTimezone(new Date(), tz);
+  const config = normalizeDailyDisciplineGoalsConfig(params.featurePreferences?.dailyDiscipline);
+  const history = normalizeDailyDisciplineTargetHistory(params.featurePreferences?.dailyDisciplineTargetHistory);
+  const index = buildDailyDisciplineIndex({
+    reports: params.reports,
+    finalReviews: params.finalReviews,
+    timezone: tz,
+  });
+
+  const evalDay = (dk: string) =>
+    evaluateDailyDisciplineDayFromIndex({
+      dateKey: dk,
+      todayDateKey,
+      timezone: tz,
+      config,
+      history,
+      index,
+    });
+
+  const selectedDay = evalDay(params.anchorDateKey);
+  const weekKey = getIsoWeekKeyFromDate(params.anchorDateKey);
+  const weekDates = getWeekDatesContaining(params.anchorDateKey);
+  const weekly = summarizeDisciplinePeriod(weekKey, weekDates.map(evalDay));
+
+  const monthKey = getMonthKeyFromDate(params.anchorDateKey);
+  const { dates: monthDates } = getMonthDates(monthKey);
+  const monthly = summarizeDisciplinePeriod(monthKey, monthDates.map(evalDay));
+
+  // Non-punitive active-day streak up to todayDateKey (checks up to 60 calendar days back)
+  let currentStreakDays = 0;
+  if (config.enabled) {
+    let cursor = todayDateKey;
+    for (let i = 0; i < 60; i++) {
+      const res = evalDay(cursor);
+      if (res.status === 'Rest day') {
+        cursor = getPreviousCalendarDate(cursor);
+        continue;
+      }
+      if (res.status === 'Completed') {
+        currentStreakDays++;
+        cursor = getPreviousCalendarDate(cursor);
+        continue;
+      }
+      // If today is still in progress or not started, check streak ending yesterday without breaking!
+      if (i === 0) {
+        cursor = getPreviousCalendarDate(cursor);
+        continue;
+      }
+      break;
+    }
+  }
+
+  return {
+    todayDateKey,
+    selectedDay,
+    weekly,
+    monthly,
+    currentStreakDays,
+  };
+}
+
+export function getEligibleUnassessedAnalysesForDate(params: {
+  dateKey: string;
+  reports: SavedReport[];
+  finalReviews: FinalReviewSnapshot[];
+  timezone?: string;
+}): SavedReport[] {
+  const tz = params.timezone || 'UTC';
+  const index = buildDailyDisciplineIndex({
+    reports: params.reports,
+    finalReviews: params.finalReviews,
+    timezone: tz,
+  });
+  const dayReports = index.reportsByDate.get(params.dateKey) || [];
+  return dayReports.filter((rep) => !index.completedByReportId.has(rep.id));
+}
+
+
+
 
 
 

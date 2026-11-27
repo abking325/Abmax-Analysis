@@ -453,40 +453,47 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
   const normalizedDirection = cleanDirection;
 
   return (
-    <div className="p-3 rounded border border-app bg-app-secondary/50 space-y-2.5">
+    <div className="p-3 rounded border border-app bg-app-secondary space-y-2.5">
       {/* Title & Active Direction + Confirmation Display */}
-      <div className="text-xs font-bold uppercase tracking-wider text-app-main pb-1 border-b border-app/60 flex items-center justify-between gap-2 flex-wrap">
-        <span className="flex items-center gap-1.5">
-          <span>{label}</span>
-        </span>
-        {(normalizedDirection || cleanConfirmation) && (
-          <div className="flex items-center gap-1 flex-wrap">
-            {normalizedDirection && (
-              <span
-                className={`text-[11px] font-semibold px-2 py-0.5 rounded ${
-                  normalizedDirection === 'Bullish'
-                    ? 'bg-emerald-pale text-bullish border border-emerald-500/30'
-                    : normalizedDirection === 'Bearish'
-                    ? 'bg-bearish-pale text-bearish border border-rose-500/30'
-                    : 'bg-slate-200 dark:bg-slate-700 text-app-main border border-slate-400/40'
-                }`}
-              >
-                {normalizedDirection}
-              </span>
-            )}
-            {cleanConfirmation && (
-              <span
-                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border normal-case ${
-                  cleanConfirmation === 'Confirmed'
-                    ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
-                    : 'bg-amber-100 dark:bg-amber-950/40 text-amber-theme border-amber-400/40'
-                }`}
-              >
-                {cleanConfirmation}
-              </span>
-            )}
-          </div>
-        )}
+      <div className="pb-1 border-b border-app space-y-0.5">
+        <div className="text-xs font-bold uppercase tracking-wider text-app-main flex items-center justify-between gap-2 flex-wrap">
+          <span className="flex items-center gap-1.5">
+            <span>{label}</span>
+          </span>
+          {(normalizedDirection || cleanConfirmation) && (
+            <div className="flex items-center gap-1 flex-wrap">
+              {normalizedDirection && (
+                <span
+                  className={`text-[11px] font-semibold px-2 py-0.5 rounded ${
+                    normalizedDirection === 'Bullish'
+                      ? 'bg-emerald-pale text-bullish border border-emerald-500/30'
+                      : normalizedDirection === 'Bearish'
+                      ? 'bg-bearish-pale text-bearish border border-rose-500/30'
+                      : 'bg-slate-200 dark:bg-slate-700 text-app-main border border-slate-400/40'
+                  }`}
+                >
+                  {normalizedDirection}
+                </span>
+              )}
+              {cleanConfirmation && (
+                <span
+                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border normal-case ${
+                    cleanConfirmation === 'Confirmed'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                      : 'bg-amber-100 dark:bg-amber-950/40 text-amber-theme border-amber-400/40'
+                  }`}
+                >
+                  {cleanConfirmation}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="text-[10px] text-app-secondary font-normal">
+          {label === 'SWING'
+            ? 'BOS = Swing continuation · MSS = candle-close reversal (user-recorded)'
+            : 'iBOS = Internal continuation · MSS = candle-close shift · CHoCH (user-recorded)'}
+        </div>
       </div>
 
       {/* Direction Choices, Confirmation Choices & Action Buttons */}
@@ -577,10 +584,10 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
                     ? 'bg-emerald-theme text-white border-emerald-600 shadow-2xs'
                     : 'bg-app-field border-app text-app-main hover:bg-emerald-50 dark:hover:bg-emerald-950/30 hover:border-emerald-500'
                 }`}
-                title="Record Break of Structure (BOS)"
+                title={label === 'SWING' ? 'Record Break of Structure (BOS)' : 'Record Internal Break of Structure (iBOS)'}
               >
                 <Plus className="w-3 h-3" />
-                <span>BOS</span>
+                <span>{label === 'SWING' ? 'BOS' : 'iBOS'}</span>
               </button>
 
               <button
@@ -622,7 +629,11 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
         <div className="p-3 rounded-md bg-emerald-50/40 dark:bg-emerald-950/30 border border-emerald-500/50 space-y-2.5 animate-in fade-in duration-100">
           <div className="flex items-center justify-between pb-1.5 border-b border-emerald-500/30">
             <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
-              <span>+ Record Break of Structure (BOS)</span>
+              <span>
+                {label === 'SWING'
+                  ? '+ Record Break of Structure (BOS)'
+                  : '+ Record Internal Break (iBOS)'}
+              </span>
               <span className="text-[10px] font-normal text-app-secondary">
                 ({bosDirection} continuation)
               </span>
@@ -700,7 +711,7 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
               onClick={handleConfirmBOS}
               className="px-3 py-1 text-xs font-semibold text-white bg-emerald-theme hover:bg-emerald-700 rounded transition-colors cursor-pointer shadow-2xs"
             >
-              Confirm BOS
+              Confirm {label === 'SWING' ? 'BOS' : 'iBOS'}
             </button>
           </div>
         </div>
@@ -710,8 +721,11 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
       {activeAction === 'mss' && (
         <div className="p-3 rounded-md bg-purple-50/40 dark:bg-purple-950/30 border border-purple-500/50 space-y-2.5 animate-in fade-in duration-100">
           <div className="flex items-center justify-between pb-1.5 border-b border-purple-500/30">
-            <span className="text-xs font-bold text-purple-900 dark:text-purple-300 flex items-center gap-1.5">
+            <span className="text-xs font-bold text-purple-900 dark:text-purple-300 flex items-center gap-1.5 flex-wrap">
               <span>+ Record Market Structure Shift (MSS)</span>
+              <span className="text-[10px] font-normal text-app-secondary">
+                (Candle-close reversal)
+              </span>
             </span>
             <button
               type="button"
@@ -998,7 +1012,7 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
 
       {/* History Section: Collapsed by default (Controlled by showHistory toggle) */}
       {showHistory && (
-        <div className="pt-1.5 border-t border-app/40">
+        <div className="pt-1.5 border-t border-app">
           <div className="flex items-center justify-between">
             <button
               type="button"
@@ -1015,7 +1029,7 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
             </button>
             {history && history.length > 0 && (
               <span className="text-[10px] text-app-secondary">
-                Latest: {history[0].type} {history[0].direction}
+                Latest: {history[0].type === 'BOS' && label === 'INTERNAL' ? 'iBOS' : history[0].type} {history[0].direction}
               </span>
             )}
           </div>
@@ -1024,8 +1038,8 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
           {isHistoryOpen && (
             <div className="mt-2 space-y-1.5 animate-in fade-in duration-100">
               {(!history || history.length === 0) ? (
-                <div className="p-2 text-center text-xs text-app-secondary bg-app-field/60 border border-dashed border-app/70 rounded">
-                  No structure events recorded yet. Use <strong className="text-emerald-theme">+ BOS</strong> or <strong className="text-purple-600 dark:text-purple-400">+ MSS</strong> above.
+                <div className="p-2 text-center text-xs text-app-secondary bg-app-field border border-dashed border-app rounded">
+                  No structure events recorded yet. Use <strong className="text-emerald-theme">{label === 'SWING' ? '+ BOS' : '+ iBOS'}</strong> or <strong className="text-purple-600 dark:text-purple-400">+ MSS</strong> above.
                 </div>
               ) : (
                 <div className="space-y-1.5">
@@ -1040,7 +1054,7 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
                         className={`p-2 rounded border text-xs transition-colors ${
                           isLatest
                             ? 'bg-app-main border-emerald-500/40 shadow-2xs'
-                            : 'bg-app-field/60 border-app/60'
+                            : 'bg-app-field border-app'
                         }`}
                       >
                         {!isEditing ? (
@@ -1059,7 +1073,7 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
                                     : 'bg-amber-100 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-500/40'
                                 }`}
                               >
-                                {evt.type}
+                                {evt.type === 'BOS' && label === 'INTERNAL' ? 'iBOS' : evt.type}
                               </span>
 
                               <span
@@ -1073,7 +1087,7 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
                               </span>
 
                               {evt.brokenLevel && (
-                                <span className="font-mono text-[11px] text-app-main bg-app-field px-1.5 py-0.5 rounded border border-app/50">
+                                <span className="font-mono text-[11px] text-app-main bg-app-field px-1.5 py-0.5 rounded border border-app">
                                   Broken: {evt.brokenLevel}
                                 </span>
                               )}

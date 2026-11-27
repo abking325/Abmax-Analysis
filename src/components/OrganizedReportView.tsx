@@ -1,12 +1,20 @@
 import React, { useState } from 'react';
 import {
+  ALL_TIMEFRAME_ORDER,
+  EXTENDED_TIMEFRAME_ORDER,
+  getAlignmentTimeframes,
+  getTimeframeDisplayLabel,
+  getTimeframeLongLabel,
   JournalLaunchContext,
   ReportPresentationConfig,
   SavedReport,
+  ScenarioDisplayView,
+  ScenarioSortMode,
   TimeframeId,
   TIMEFRAME_ORDER,
   getPersonalBiasLabel,
   isHigherPersonalBiasTimeframe,
+  normalizeScenarioMeta,
   normalizeStructureDirectionAndConfirmation,
 } from '../types/journal';
 import {
@@ -15,11 +23,14 @@ import {
   formatReadableAnalysisDate,
   formatTradeCombinedStatus,
   isDeepAnalysisAligned,
+  isTimeframeDataPopulated,
   getTimeframeStructureAlignment,
   getTimeframePairAlignments,
+  sortScenariosByPreference,
 } from '../utils/analysisUtils';
 import {
   Image as ImageIcon,
+  Check,
   CheckCircle,
   AlertCircle,
   ChevronDown,
@@ -40,16 +51,33 @@ interface OrganizedReportViewProps {
   onLaunchJournalFromTrade?: (ctx: Omit<JournalLaunchContext, 'requestId'>) => void;
   linkedJournalCountByTradeId?: Record<string, number>;
   presentationConfig?: ReportPresentationConfig;
+  scenarioView?: ScenarioDisplayView;
+  scenarioSortMode?: ScenarioSortMode;
 }
 
-const TIMEFRAME_DISPLAY_NAMES: Record<TimeframeId, string> = {
+const TIMEFRAME_DISPLAY_NAMES: Record<string, string> = {
+  '1Y': '1-YEAR',
+  '6MO': '6-MONTH',
+  '3MO': '3-MONTH',
   Monthly: 'MONTHLY',
+  '2W': '2-WEEK',
   Weekly: 'WEEKLY',
+  '3D': '3-DAY',
   Daily: 'DAILY',
+  '12H': '12-HOUR',
+  '8H': '8-HOUR',
+  '6H': '6-HOUR',
   '4H': '4-HOUR',
+  '3H': '3-HOUR',
+  '2H': '2-HOUR',
   '1H': '1-HOUR',
+  '45MIN': '45-MIN',
+  '30MIN': '30-MIN',
   '15M': '15-MINUTE',
+  '10MIN': '10-MIN',
   '5M': '5-MINUTE',
+  '3MIN': '3-MIN',
+  '2MIN': '2-MIN',
   '1M': '1-MINUTE',
 };
 
@@ -62,6 +90,8 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
   onLaunchJournalFromTrade,
   linkedJournalCountByTradeId = {},
   presentationConfig,
+  scenarioView = 'classic',
+  scenarioSortMode = 'number',
 }) => {
   const [expandedCharts, setExpandedCharts] = useState<Record<string, boolean>>({});
   const [deleteTradeConfirmId, setDeleteTradeConfirmId] = useState<string | null>(null);
@@ -87,29 +117,50 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
       : Boolean(expandedCharts[tf]);
   };
 
-  const overallAlign = calculateOverallAlignment(report.timeframes);
-  const deepAlignedCount = TIMEFRAME_ORDER.filter(
-    (tf) => report.timeframes[tf] && isDeepAnalysisAligned(report.timeframes[tf])
+  const alignmentTimeframes = getAlignmentTimeframes(report.visibilityConfig);
+  const overallAlign = calculateOverallAlignment(report.timeframes, alignmentTimeframes);
+  const deepAlignedCount = alignmentTimeframes.filter(
+    (tf) => report.timeframes[tf] && isDeepAnalysisAligned(report.timeframes[tf]!)
   ).length;
-  const isAllDeepAligned = deepAlignedCount === TIMEFRAME_ORDER.length;
+  const isAllDeepAligned = alignmentTimeframes.length > 0 && deepAlignedCount === alignmentTimeframes.length;
   const matchingValues = findMatchingValues(report.timeframes);
 
+  const visibleTfs = ALL_TIMEFRAME_ORDER.filter((tf) => {
+    if (secVis?.timeframes && secVis.timeframes[tf] === false) return false;
+    if ((TIMEFRAME_ORDER as TimeframeId[]).includes(tf)) return true;
+    if (alignmentTimeframes.includes(tf)) return true;
+    return isTimeframeDataPopulated(report.timeframes?.[tf]);
+  });
+
   // Groupings for the balanced columns on desktop (mobile is always 1 column)
+  const hasExtendedVisible = visibleTfs.some((tf) => EXTENDED_TIMEFRAME_ORDER.includes(tf as any));
   let leftTfs: TimeframeId[] = ['Monthly', 'Weekly', 'Daily'];
   let midTfs: TimeframeId[] = ['4H', '1H', '15M'];
   let rightTfs: TimeframeId[] = ['5M', '1M'];
   let gridColsClass = 'grid-cols-1 md:grid-cols-3 max-w-5xl';
 
   if (desktopLayout === '1-col') {
-    leftTfs = ['Monthly', 'Weekly', 'Daily', '4H', '1H', '15M', '5M', '1M'];
+    leftTfs = visibleTfs;
     midTfs = [];
     rightTfs = [];
     gridColsClass = 'grid-cols-1 max-w-3xl';
   } else if (desktopLayout === '2-col') {
-    leftTfs = ['Monthly', 'Weekly', 'Daily', '4H'];
-    midTfs = ['1H', '15M', '5M', '1M'];
+    if (!hasExtendedVisible) {
+      leftTfs = ['Monthly', 'Weekly', 'Daily', '4H'];
+      midTfs = ['1H', '15M', '5M', '1M'];
+    } else {
+      const half = Math.ceil(visibleTfs.length / 2);
+      leftTfs = visibleTfs.slice(0, half);
+      midTfs = visibleTfs.slice(half);
+    }
     rightTfs = [];
     gridColsClass = 'grid-cols-1 md:grid-cols-2 max-w-4xl';
+  } else if (hasExtendedVisible) {
+    const firstBreak = Math.max(1, Math.ceil(visibleTfs.length * 0.38));
+    const secondBreak = Math.max(firstBreak + 1, Math.ceil(visibleTfs.length * 0.72));
+    leftTfs = visibleTfs.slice(0, firstBreak);
+    midTfs = visibleTfs.slice(firstBreak, secondBreak);
+    rightTfs = visibleTfs.slice(secondBreak);
   }
 
   const separatorClass = separators === 'bold' ? 'border-b-2 border-gray-400' : 'border-b border-gray-200';
@@ -133,6 +184,66 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
     return 'bg-gray-100 text-gray-600 border-gray-200';
   };
 
+  const renderRetailStrategyBlock = () => {
+    if (secVis?.notesAndLevels?.retailStrategy === false) return null;
+    if (!report.retailStrategies || report.retailStrategies.length === 0) return null;
+    return (
+      <section className={`pt-2 space-y-2 ${separatorClass} pb-3`}>
+        <h2 className={`${headingTextClass} font-bold tracking-wider text-emerald-800 uppercase`}>
+          RETAIL STRATEGY ({report.retailStrategies.length})
+        </h2>
+        <div className="space-y-2">
+          {report.retailStrategies.map((entry) => {
+            const imgUrl = entry.chartImageId ? imagesMap[entry.chartImageId] : undefined;
+            return (
+              <div
+                key={entry.id}
+                className="p-2 rounded border border-gray-200 bg-gray-50/80 space-y-1 text-[10px]"
+              >
+                <div className="flex items-center justify-between gap-1 flex-wrap">
+                  <span className="font-bold text-gray-900">
+                    {entry.type === 'chart_pattern' ? 'Pattern' : 'Indicator'}: {entry.title || 'Untitled'} ({getTimeframeDisplayLabel(entry.timeframe)})
+                  </span>
+                  {entry.interpretation && (
+                    <span className={`px-1.5 py-0.2 rounded border text-[9px] font-bold ${getBiasBadgeClass(entry.interpretation)}`}>
+                      {entry.interpretation}
+                    </span>
+                  )}
+                </div>
+                {entry.type === 'chart_pattern' ? (
+                  <div className="text-gray-700 space-y-0.5">
+                    {entry.necklineOrTrigger && <div>Trigger: {entry.necklineOrTrigger}</div>}
+                    {entry.keyZoneOrBoundary && <div>Zone: {entry.keyZoneOrBoundary}</div>}
+                    {entry.breakoutStatus && <div>Status: {entry.breakoutStatus}</div>}
+                    {entry.volumeOrConfirmation && <div>Confirmation: {entry.volumeOrConfirmation}</div>}
+                    {entry.targetOrInvalidationNotes && <div>Target/Inv: {entry.targetOrInvalidationNotes}</div>}
+                  </div>
+                ) : (
+                  <div className="text-gray-700 space-y-0.5">
+                    {entry.configuration && <div>Config: {entry.configuration}</div>}
+                    {entry.recordedValue && <div>Value: {entry.recordedValue}</div>}
+                    {entry.signalOrCondition && <div>Signal: {entry.signalOrCondition}</div>}
+                    {entry.observationTimestamp && <div>Observed: {entry.observationTimestamp}</div>}
+                  </div>
+                )}
+                {entry.notes && <div className="text-gray-800 whitespace-pre-wrap">{entry.notes}</div>}
+                {imgUrl && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenViewer?.(imgUrl, `${entry.title || 'Retail Strategy'} (${getTimeframeDisplayLabel(entry.timeframe)})`)}
+                    className="inline-flex items-center gap-1 text-[9px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                  >
+                    <ImageIcon className="w-3 h-3" /> View chart image
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+    );
+  };
+
   const renderTimeframeSection = (tfId: TimeframeId) => {
     const secVis = presentationConfig?.sectionVisibility;
     if (secVis?.timeframes && secVis.timeframes[tfId] === false) {
@@ -140,7 +251,7 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
     }
 
     const tf = report.timeframes[tfId];
-    const label = TIMEFRAME_DISPLAY_NAMES[tfId];
+    const label = TIMEFRAME_DISPLAY_NAMES[tfId] || getTimeframeLongLabel(tfId).toUpperCase();
 
     if (!tf) {
       if (!showEmptySections) return null;
@@ -201,7 +312,9 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
     const hasFractal = Boolean(
       fractalNorm.direction ||
       fractalNorm.confirmation ||
-      tf.fractal.fractalBosAt?.trim()
+      tf.fractal.fractalBosAt?.trim() ||
+      tf.fractal.swingRelation ||
+      tf.fractal.interpretation?.trim()
     ) && tfVis?.fractalStructure !== false;
     const showSupply = Boolean(tf.supplyLevels && tf.supplyLevels.length > 0) && tfVis?.supplyLevels !== false;
     const showDemand = Boolean(tf.demandLevels && tf.demandLevels.length > 0) && tfVis?.demandLevels !== false;
@@ -431,28 +544,43 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
                   </div>
                 )}
 
-                {/* Fractal */}
+                {/* Fractal (CHoCH) */}
                 {hasFractal && (
-                  <div className="flex flex-wrap items-baseline gap-x-1.5 pt-1 border-t border-gray-100">
-                    <span className="font-sans font-bold text-gray-600 text-[10px] tracking-wider uppercase">
-                      FRACTAL:
-                    </span>
-                    <span
-                      className={`font-semibold ${
-                        fractalNorm.direction === 'Bullish'
-                          ? 'text-emerald-700'
-                          : fractalNorm.direction === 'Bearish'
-                          ? 'text-rose-700'
-                          : 'text-gray-700'
-                      }`}
-                    >
-                      {fractalNorm.direction || '—'}
-                      {fractalNorm.confirmation ? ` (${fractalNorm.confirmation})` : ''}
-                    </span>
-                    <span className="text-gray-300">·</span>
-                    <span className="text-gray-700">
-                      BOS: {tf.fractal.fractalBosAt || '—'}
-                    </span>
+                  <div className="pt-1 border-t border-gray-100 space-y-0.5">
+                    <div className="flex flex-wrap items-baseline gap-x-1.5">
+                      <span className="font-sans font-bold text-gray-600 text-[10px] tracking-wider uppercase">
+                        FRACTAL (CHoCH):
+                      </span>
+                      <span
+                        className={`font-semibold ${
+                          fractalNorm.direction === 'Bullish'
+                            ? 'text-emerald-700'
+                            : fractalNorm.direction === 'Bearish'
+                            ? 'text-rose-700'
+                            : 'text-gray-700'
+                        }`}
+                      >
+                        {fractalNorm.direction || '—'}
+                        {fractalNorm.confirmation ? ` (${fractalNorm.confirmation})` : ''}
+                      </span>
+                      <span className="text-gray-300">·</span>
+                      <span className="text-gray-700">
+                        BOS: {tf.fractal.fractalBosAt || '—'}
+                      </span>
+                      {tf.fractal.swingRelation && (
+                        <>
+                          <span className="text-gray-300">·</span>
+                          <span className="text-gray-700 font-sans font-semibold">
+                            {tf.fractal.swingRelation === 'pullback' ? 'Pullback vs Swing' : 'Main Trend vs Swing'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {tf.fractal.interpretation?.trim() && (
+                      <div className="font-sans text-gray-700 whitespace-pre-wrap">
+                        {tf.fractal.interpretation.trim()}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -710,8 +838,7 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
 
             {/* Individual timeframe boxes in exact order with readable direction labels */}
             <div className="flex items-center gap-1.5 flex-wrap">
-              {TIMEFRAME_ORDER.map((tf) => {
-                if (secVis?.timeframes && secVis.timeframes[tf] === false) return null;
+              {visibleTfs.map((tf) => {
                 const b = report.timeframes[tf]?.overallBias;
                 return (
                   <div
@@ -726,7 +853,7 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
                         : 'bg-gray-50 text-gray-500 border-gray-200'
                     }`}
                   >
-                    <span className="font-bold text-gray-800">{tf}:</span>
+                    <span className="font-bold text-gray-800">{getTimeframeDisplayLabel(tf)}:</span>
                     <span>{b || 'Not selected'}</span>
                   </div>
                 );
@@ -786,7 +913,8 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
           {/* 2. Left Timeframes */}
           {leftTfs.map((tfId) => renderTimeframeSection(tfId))}
 
-          {/* In 1-column layout, append overall notes in this column */}
+          {/* In 1-column layout, append Retail Strategy + overall notes in this column */}
+          {desktopLayout === '1-col' && renderRetailStrategyBlock()}
           {desktopLayout === '1-col' && secVis?.notesAndLevels?.overallNotes !== false && (
             <section className="pt-2 space-y-1.5">
               <h2 className={`${headingTextClass} font-bold tracking-wider text-emerald-800 uppercase`}>
@@ -808,7 +936,8 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
           <div className={`space-y-3 ${desktopLayout === '3-col' ? 'md:border-r md:border-gray-200 md:pr-6 lg:pr-8' : ''}`}>
             {midTfs.map((tfId) => renderTimeframeSection(tfId))}
 
-            {/* In 2-column layout, append overall notes in this column */}
+            {/* In 2-column layout, append Retail Strategy + overall notes in this column */}
+            {desktopLayout === '2-col' && renderRetailStrategyBlock()}
             {desktopLayout === '2-col' && secVis?.notesAndLevels?.overallNotes !== false && (
               <section className="pt-2 space-y-1.5">
                 <h2 className={`${headingTextClass} font-bold tracking-wider text-emerald-800 uppercase`}>
@@ -830,6 +959,8 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
         {rightTfs.length > 0 && (
           <div className="space-y-3">
             {rightTfs.map((tfId) => renderTimeframeSection(tfId))}
+
+            {renderRetailStrategyBlock()}
 
             {/* 9. Overall Notes */}
             {secVis?.notesAndLevels?.overallNotes !== false && (
@@ -866,16 +997,69 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
 
           {report.scenarios && report.scenarios.length > 0 ? (
             <div className="space-y-3">
-              {report.scenarios.map((sc, idx) => (
+              {sortScenariosByPreference(report.scenarios, scenarioSortMode).map((sc, idx) => {
+                const linkedTrades = (report.trades || []).filter((t) => t.scenarioId === sc.id);
+                const meta = normalizeScenarioMeta(sc, linkedTrades.length);
+                const isInvalid = meta.validity === 'Invalid';
+                const isValid = meta.validity === 'Valid';
+                const isDesk = scenarioView === 'trading_desk';
+                return (
                 <div
                   key={sc.id || idx}
-                  className="bg-gray-50/70 p-3 rounded border border-gray-200 space-y-2 text-[11px] leading-relaxed"
+                  className={`relative overflow-hidden p-3 rounded space-y-2 text-[11px] leading-relaxed ${
+                    isDesk ? 'border-2' : 'border'
+                  } ${
+                    isInvalid
+                      ? 'bg-rose-50/40 border-rose-300'
+                      : isValid
+                      ? 'bg-emerald-50/30 border-emerald-300'
+                      : isDesk
+                      ? 'bg-slate-50 border-slate-300'
+                      : 'bg-gray-50/70 border-gray-200'
+                  }`}
                 >
-                  <div className="flex items-center justify-between gap-2 flex-wrap pb-1.5 border-b border-gray-200">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-gray-900">
+                  {isInvalid && (
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 w-full h-full text-rose-500/20"
+                    >
+                      <line x1="2" y1="2" x2="98" y2="98" stroke="currentColor" strokeWidth="3.5" vectorEffect="non-scaling-stroke" />
+                      <line x1="98" y1="2" x2="2" y2="98" stroke="currentColor" strokeWidth="3.5" vectorEffect="non-scaling-stroke" />
+                    </svg>
+                  )}
+                  <div className="relative flex items-center justify-between gap-2 flex-wrap pb-1.5 border-b border-gray-200">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className={`${isDesk ? 'text-xs font-extrabold uppercase tracking-tight' : 'font-bold'} text-gray-900`}>
                         {sc.label || `Scenario ${idx + 1}`}
                       </span>
+                      {meta.grade && (
+                        <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-slate-800 text-white">
+                          {meta.grade}
+                        </span>
+                      )}
+                      {isValid && (
+                        <span className="inline-flex items-center gap-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded border bg-emerald-100 text-emerald-800 border-emerald-300">
+                          <Check className="w-2.5 h-2.5" />
+                          Valid
+                        </span>
+                      )}
+                      {isInvalid && (
+                        <span aria-label="Invalid" className="text-[9px] font-bold px-1.5 py-0.5 rounded border bg-rose-100 text-rose-800 border-rose-300 uppercase">
+                          Invalid
+                        </span>
+                      )}
+                      {isValid && (
+                        <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded border bg-white text-gray-700 border-gray-300">
+                          {meta.executionStatus}
+                        </span>
+                      )}
+                      {linkedTrades.length > 0 && (
+                        <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded border bg-emerald-50 text-emerald-800 border-emerald-300">
+                          {linkedTrades.length} linked {linkedTrades.length === 1 ? 'trade' : 'trades'}
+                        </span>
+                      )}
                       {(sc.strategy || sc.strategySnapshot?.name) && (
                         <span className="text-gray-600 font-medium">
                           — {sc.strategy || sc.strategySnapshot?.name}
@@ -896,38 +1080,40 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
                   </div>
 
                   {sc.description && (
-                    <div>
+                    <div className="relative">
                       <span className="font-bold text-gray-700">Description: </span>
                       <span className="text-gray-800 whitespace-pre-wrap">{sc.description}</span>
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
-                    {sc.entryConditions && (
-                      <div className="bg-white/80 p-2 rounded border border-gray-200">
-                        <span className="font-bold text-gray-700 block mb-0.5">
-                          Entry Conditions / Rules:
-                        </span>
-                        <span className="text-gray-800 whitespace-pre-wrap">
-                          {sc.entryConditions}
-                        </span>
-                      </div>
-                    )}
-                    {sc.invalidationConditions && (
-                      <div className="bg-white/80 p-2 rounded border border-gray-200">
-                        <span className="font-bold text-rose-800 block mb-0.5">
-                          Invalidation Conditions:
-                        </span>
-                        <span className="text-gray-800 whitespace-pre-wrap">
-                          {sc.invalidationConditions}
-                        </span>
-                      </div>
-                    )}
-                  </div>
+                  {scenarioView !== 'minimal' && (sc.entryConditions || sc.invalidationConditions) && (
+                    <div className="relative grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+                      {sc.entryConditions && (
+                        <div className="bg-white/80 p-2 rounded border border-gray-200">
+                          <span className="font-bold text-gray-700 block mb-0.5">
+                            Entry Conditions / Rules:
+                          </span>
+                          <span className="text-gray-800 whitespace-pre-wrap">
+                            {sc.entryConditions}
+                          </span>
+                        </div>
+                      )}
+                      {sc.invalidationConditions && (
+                        <div className="bg-white/80 p-2 rounded border border-gray-200">
+                          <span className="font-bold text-rose-800 block mb-0.5">
+                            Invalidation Conditions:
+                          </span>
+                          <span className="text-gray-800 whitespace-pre-wrap">
+                            {sc.invalidationConditions}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Scenario Setup Images */}
                   {secVis?.scenariosAndTrades?.scenarioImages !== false && sc.images && sc.images.length > 0 && (
-                    <div className="pt-2 border-t border-gray-200">
+                    <div className="relative pt-2 border-t border-gray-200">
                       <span className="font-bold text-gray-700 block mb-1">
                         Setup Charts ({sc.images.length}):
                       </span>
@@ -962,7 +1148,8 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <p className="text-[11px] text-gray-400 italic">No scenarios recorded.</p>
@@ -1157,6 +1344,15 @@ export const OrganizedReportView: React.FC<OrganizedReportViewProps> = ({
                     {trd.riskReward && (
                       <span>
                         R:R: <strong className="text-gray-900">{trd.riskReward}</strong>
+                      </span>
+                    )}
+                    {trd.realizedPnl && (
+                      <span>
+                        P&amp;L:{' '}
+                        <strong className="text-gray-900">
+                          {trd.realizedPnl}
+                          {trd.pnlCurrency ? ` ${trd.pnlCurrency}` : ''}
+                        </strong>
                       </span>
                     )}
                     {trd.closedDate && (

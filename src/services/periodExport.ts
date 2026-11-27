@@ -1,5 +1,8 @@
 import { jsPDF } from 'jspdf';
 import {
+  ALL_TIMEFRAME_ORDER,
+  EXTENDED_TIMEFRAME_ORDER,
+  getTimeframeDisplayLabel,
   JournalEntry,
   RecordedTrade,
   SavedReport,
@@ -7,6 +10,7 @@ import {
   HIGHER_BIAS_TIMEFRAMES,
   getPersonalBiasLabel,
 } from '../types/journal';
+import { isTimeframeDataPopulated } from '../utils/analysisUtils';
 import {
   PDF_THEMES,
   PdfExportStyle,
@@ -211,7 +215,7 @@ export async function generatePeriodPdfBlob(
     lineHeight: number,
     extraBottomGap = 0
   ) => {
-    const lines = doc.splitTextToSize(text, maxWidth);
+    const lines = doc.splitTextToSize(text, Math.max(20, maxWidth * 0.9));
     for (const line of lines) {
       ensureSpace(lineHeight + 1);
       doc.text(line, x, curY);
@@ -357,6 +361,13 @@ export async function generatePeriodPdfBlob(
         }).join('  ');
         drawWrapped(`Biases: ${biasParts}`, marginX + 2, usableWidth - 4, 3.1, 0.3);
 
+        const extBiases = EXTENDED_TIMEFRAME_ORDER
+          .filter((tf) => isTimeframeDataPopulated(tfData[tf]))
+          .map((tf) => `${getTimeframeDisplayLabel(tf)}:${tfData[tf]?.overallBias || '—'}`);
+        if (extBiases.length > 0) {
+          drawWrapped(`Extended Timeframes: ${extBiases.join('  ')}`, marginX + 2, usableWidth - 4, 3.1, 0.3);
+        }
+
         if (mode === 'full') {
           for (const htf of HIGHER_BIAS_TIMEFRAMES) {
             const pNote = (tfData[htf] as { personalBiasNotes?: string } | undefined)?.personalBiasNotes?.trim();
@@ -367,6 +378,13 @@ export async function generatePeriodPdfBlob(
             }
           }
           doc.setFont('helvetica', 'normal');
+          if (rpt.retailStrategies && rpt.retailStrategies.length > 0) {
+            const retailSummary = rpt.retailStrategies
+              .map((rs) => `${rs.title || rs.type} (${getTimeframeDisplayLabel(rs.timeframe)}${rs.interpretation ? `, ${rs.interpretation}` : ''})`)
+              .join('; ');
+            doc.setTextColor(...theme.secondaryText);
+            drawWrapped(`Retail Strategy: ${retailSummary}`, marginX + 2, usableWidth - 4, 3.1, 0.3);
+          }
         }
 
         const noteText = rpt.overallNotes || (rpt as any).data?.summaryNotes || '';
@@ -409,11 +427,11 @@ export async function generatePeriodPdfBlob(
         const dirColor = getPdfStatusColor(trd.direction, theme.isDark);
         doc.setTextColor(...dirColor);
         doc.text(dirLabel, marginX, curY);
-        const dirW = doc.getTextWidth(dirLabel) + 2;
+        const dirW = doc.getTextWidth(dirLabel) * 1.1 + 2.8;
 
         doc.setTextColor(...theme.primaryText);
         const titleStr = `${trd.pair} (${trd.date || '—'}) — ${trd.scenarioLabel || 'Execution'}`;
-        const firstLineMaxW = Math.max(40, usableWidth - dirW);
+        const firstLineMaxW = Math.max(40, (usableWidth - dirW) * 0.9);
         const titleLines = doc.splitTextToSize(titleStr, firstLineMaxW);
         doc.text(titleLines[0] || '', marginX + dirW, curY);
         curY += 3.5;
@@ -598,14 +616,24 @@ export async function generatePeriodPdfBlob(
       for (const rpt of filteredReports) {
         const resolvedMap = await resolveAllReportImages(rpt, userId, imagesMap);
 
-        for (const tf of TIMEFRAME_ORDER) {
+        for (const tf of ALL_TIMEFRAME_ORDER) {
           const imgId = rpt.timeframes?.[tf]?.chartImageId;
           if (imgId) {
             attachmentItems.push({
               id: imgId,
-              label: `${rpt.pair} • ${tf} CHART`,
+              label: `${rpt.pair} • ${getTimeframeDisplayLabel(tf)} CHART`,
               sublabel: `${rpt.date}${rpt.title ? ` — ${rpt.title}` : ''}`,
               imgUrl: resolvedMap[imgId] || resolvedMap[tf],
+            });
+          }
+        }
+        for (const entry of rpt.retailStrategies || []) {
+          if (entry.chartImageId) {
+            attachmentItems.push({
+              id: entry.chartImageId,
+              label: `${rpt.pair} • RETAIL: ${entry.title || entry.type}`,
+              sublabel: `${rpt.date} · ${getTimeframeDisplayLabel(entry.timeframe)}`,
+              imgUrl: resolvedMap[entry.chartImageId],
             });
           }
         }
@@ -739,12 +767,12 @@ export async function generatePeriodPdfBlob(
           doc.setFont('helvetica', 'bold');
           doc.setFontSize(7.5);
           doc.setTextColor(...theme.headingText);
-          doc.text(doc.splitTextToSize(item.label, maxImgW - 2)[0] || item.label, cardX + 3, cardY + 4);
+          doc.text(doc.splitTextToSize(item.label, maxImgW - 8)[0] || item.label, cardX + 3, cardY + 4);
 
           doc.setFont('helvetica', 'normal');
           doc.setFontSize(6.5);
           doc.setTextColor(...theme.secondaryText);
-          doc.text(doc.splitTextToSize(item.sublabel, maxImgW - 2)[0] || item.sublabel, cardX + 3, cardY + 7);
+          doc.text(doc.splitTextToSize(item.sublabel, maxImgW - 8)[0] || item.sublabel, cardX + 3, cardY + 7);
 
           if (item.imgUrl && !dims.error) {
             try {

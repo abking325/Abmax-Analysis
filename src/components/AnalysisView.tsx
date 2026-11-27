@@ -15,10 +15,15 @@ import {
   Edit2,
   Eye,
   Copy,
+  FileUp,
+  Undo2,
 } from 'lucide-react';
 import {
+  ALL_TIMEFRAME_ORDER,
   AnalysisData,
   AnalysisTiming,
+  AppFeaturePreferences,
+  AppNotification,
   DEFAULT_INSTRUMENTS_CONFIG,
   DEFAULT_VISIBILITY_CONFIG,
   InstrumentsConfig,
@@ -26,19 +31,26 @@ import {
   OpeningCandleEntry,
   OpeningCandleSession,
   PlannedScenario,
+  RecordedTrade,
   SavedReport,
   SavedTemplate,
+  StructureFocusConfig,
   SupplyDemandLevel,
   TIMEFRAME_ORDER,
   TimeframeData,
   TimeframeId,
+  TradeOutcome,
   TradingPair,
   TradingSession,
   WorkspaceVisibilityConfig,
+  createDefaultAppFeaturePreferences,
   createEmptyTimeframeData,
   createInitialAnalysisData,
+  getAlignmentTimeframes,
+  getEnabledEditorTimeframes,
   getEnabledInstrumentSymbols,
   getSelectorInstrumentOptions,
+  getTimeframeDisplayLabel,
   normalizeWorkspaceVisibilityConfig,
 } from '../types/journal';
 import {
@@ -52,13 +64,25 @@ import {
 import { copyScenarioToLiveWorkspace } from '../services/liveMarketService';
 import { exportTextOrDownload } from '../utils/nativeExport';
 import { TimeframeSection } from './TimeframeSection';
+import { StructureFocusSection } from './StructureFocusSection';
+import {
+  normalizeStructureFocusConfig,
+  reconcileFocusConfigWithScenarios,
+} from '../utils/structureFocus';
 import {
   MajorLiquiditySection,
   SupplyDemandSection,
 } from './LiquidityAndSupplyDemand';
+import { RetailStrategySection } from './RetailStrategySection';
 import { PlannedScenariosSection } from './PlannedScenariosSection';
 import { SaveTemplateModal, LoadTemplateModal } from './TemplatesModal';
 import { ImageViewerModal } from './ImageViewerModal';
+import { TakeTradeModal } from './TakeTradeModal';
+import { DocumentImportModal } from './DocumentImportModal';
+import {
+  ImportUndoRecord,
+  undoLastImportFromDraft,
+} from '../services/documentImport';
 import {
   saveDraft,
   getDraft,
@@ -95,7 +119,7 @@ interface AnalysisViewProps {
   onReportSavedSuccessfully: (reportId: string) => void;
   workspaceVisibility?: WorkspaceVisibilityConfig;
   initialSessionUI?: {
-    expandedTimeframes?: Record<TimeframeId, boolean>;
+    expandedTimeframes?: Partial<Record<TimeframeId, boolean>>;
     unfinishedOc?: {
       isAdding: boolean;
       session: OpeningCandleSession;
@@ -109,7 +133,7 @@ interface AnalysisViewProps {
     expandedScenarios?: Record<string, boolean>;
   };
   onSessionUIChange?: (ui: {
-    expandedTimeframes: Record<TimeframeId, boolean>;
+    expandedTimeframes: Partial<Record<TimeframeId, boolean>>;
     unfinishedOc?: {
       isAdding: boolean;
       session: OpeningCandleSession;
@@ -128,6 +152,11 @@ interface AnalysisViewProps {
   onEditingExistingChange?: (isEditing: boolean) => void;
   onBoundReportChange?: (isBound: boolean, activeReportId?: string) => void;
   instrumentsConfig?: InstrumentsConfig;
+  featurePreferences?: AppFeaturePreferences;
+  onEmitNotification?: (
+    input: Omit<AppNotification, 'id' | 'ownerScope' | 'createdAt' | 'read'>
+  ) => Promise<void> | void;
+  isAnimationPaused?: boolean;
 }
 
 export const AnalysisView: React.FC<AnalysisViewProps> = ({
@@ -144,10 +173,14 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   onEditingExistingChange,
   onBoundReportChange,
   instrumentsConfig = DEFAULT_INSTRUMENTS_CONFIG,
+  featurePreferences = createDefaultAppFeaturePreferences(),
+  onEmitNotification,
+  isAnimationPaused = false,
 }) => {
   const { user } = useAuth();
   const [data, setData] = useState<AnalysisData>(initialData);
-  const [expandedTimeframes, setExpandedTimeframes] = useState<Record<TimeframeId, boolean>>(() => {
+  const [reportHydrationSeq, setReportHydrationSeq] = useState<number>(1);
+  const [expandedTimeframes, setExpandedTimeframes] = useState<Partial<Record<TimeframeId, boolean>>>(() => {
     return (
       initialSessionUI?.expandedTimeframes || {
         Monthly: false,
@@ -204,9 +237,20 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   const [isSavingReport, setIsSavingReport] = useState(false);
   const [saveStage, setSaveStage] = useState<'idle' | 'saving_local' | 'saved_local' | 'pending_cloud' | 'synced' | 'failed'>('idle');
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
+  const [isDocumentImportOpen, setIsDocumentImportOpen] = useState(false);
+  const [lastImportUndo, setLastImportUndo] = useState<ImportUndoRecord | null>(null);
   const [isNameReportModalOpen, setIsNameReportModalOpen] = useState(false);
   const [reportNameToSave, setReportNameToSave] = useState('');
   const [copyToLiveBanner, setCopyToLiveBanner] = useState<string | null>(null);
+  const [takeTradeScenarioTarget, setTakeTradeScenarioTarget] = useState<PlannedScenario | null>(null);
+  const [editingScenarioTrade, setEditingScenarioTrade] = useState<RecordedTrade | null>(null);
+  const [scenarioTradeNotice, setScenarioTradeNotice] = useState<string | null>(null);
+  const [focusScrollRequest, setFocusScrollRequest] = useState<{
+    timeframe: TimeframeId;
+    field: 'swing' | 'internal' | 'fractal';
+    seq: number;
+  } | null>(null);
+  const [focusNavNotice, setFocusNavNotice] = useState<string | null>(null);
 
   // Opening Candle state
   const [isAddingOc, setIsAddingOc] = useState(initialSessionUI?.unfinishedOc?.isAdding || false);
@@ -324,6 +368,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       lastSavedSnapshotRef.current = '';
       prevConfirmedAlignedRef.current = null;
       setAlignmentCelebrationBanner(null);
+      setReportHydrationSeq((s) => s + 1);
     }
   }, [initialData, initialIsBoundReport, isEditingExistingReport]);
 
@@ -534,22 +579,26 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   const activeVisibility: WorkspaceVisibilityConfig =
     workspaceVisibility || data.visibilityConfig || DEFAULT_VISIBILITY_CONFIG;
 
-  // Filter enabled timeframes based on visibility config
-  const enabledTimeframes = TIMEFRAME_ORDER.filter(
-    (tf) => activeVisibility.timeframes[tf] !== false
-  );
+  // Separate UI-visible editor timeframes from alignment scope timeframes
+  const enabledTimeframes = getEnabledEditorTimeframes(activeVisibility);
+  const alignmentTimeframes = getAlignmentTimeframes(activeVisibility);
 
-  // Alignment Calculation using enabled timeframes
-  const alignment = calculateOverallAlignment(data.timeframes, enabledTimeframes);
+  // Alignment Calculation strictly across selected alignment timeframes
+  const alignment = calculateOverallAlignment(data.timeframes, alignmentTimeframes);
   const confirmedAlignment = areRequiredTimeframesConfirmedAligned(
     data.timeframes,
-    enabledTimeframes
+    alignmentTimeframes
   );
   const [alignmentCelebrationBanner, setAlignmentCelebrationBanner] = useState<{
     bias: 'Bullish' | 'Bearish';
     count: number;
   } | null>(null);
   const prevConfirmedAlignedRef = useRef<boolean | null>(null);
+
+  const onEmitNotificationRef = useRef(onEmitNotification);
+  useEffect(() => {
+    onEmitNotificationRef.current = onEmitNotification;
+  }, [onEmitNotification]);
 
   useEffect(() => {
     const isNowAligned = confirmedAlignment.aligned;
@@ -558,15 +607,39 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       return;
     }
     if (!prevConfirmedAlignedRef.current && isNowAligned && confirmedAlignment.bias) {
-      setAlignmentCelebrationBanner({
-        bias: confirmedAlignment.bias,
-        count: enabledTimeframes.length,
-      });
+      if (featurePreferences.enableAlignmentCelebration !== false) {
+        setAlignmentCelebrationBanner({
+          bias: confirmedAlignment.bias,
+          count: alignmentTimeframes.length,
+        });
+      }
+      if (featurePreferences.enableAlignmentNotifications !== false && onEmitNotificationRef.current) {
+        const latest = dataRef.current || data;
+        const targetReportId = isBoundRef.current ? (latest.originalId || latest.id) : undefined;
+        onEmitNotificationRef.current({
+          type: 'confirmed_alignment',
+          title: `All alignment timeframes aligned — ${confirmedAlignment.bias}`,
+          message: `${latest.pair} confirmed ${confirmedAlignment.bias} alignment across ${alignmentTimeframes.length} alignment timeframes.`,
+          triggerReason: `Confirmed alignment across: ${alignmentTimeframes.map((t) => getTimeframeDisplayLabel(t)).join(', ')}`,
+          pair: latest.pair,
+          dedupeKey: `align_${latest.id}_${confirmedAlignment.bias}_${alignmentTimeframes.join('_')}`,
+          deepLink: {
+            view: 'analysis',
+            reportId: targetReportId,
+          },
+        });
+      }
     } else if (!isNowAligned) {
       setAlignmentCelebrationBanner(null);
     }
     prevConfirmedAlignedRef.current = isNowAligned;
-  }, [confirmedAlignment.aligned, confirmedAlignment.bias, enabledTimeframes.length]);
+  }, [
+    confirmedAlignment.aligned,
+    confirmedAlignment.bias,
+    alignmentTimeframes,
+    featurePreferences.enableAlignmentCelebration,
+    featurePreferences.enableAlignmentNotifications,
+  ]);
 
   // Timeframe expansion toggle
   // Keep the same timeframe header visible after collapse or save, preventing jump to scenarios or bottom
@@ -608,7 +681,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       timeframes: {
         ...prev.timeframes,
         [tf]: {
-          ...prev.timeframes[tf],
+          ...(prev.timeframes[tf] || createEmptyTimeframeData(tf)),
           overallBias: bias,
         },
       },
@@ -624,7 +697,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       ...prev,
       timeframes: {
         ...prev.timeframes,
-        [tf]: updater(prev.timeframes[tf]),
+        [tf]: updater(prev.timeframes[tf] || createEmptyTimeframeData(tf)),
       },
     }));
   };
@@ -682,7 +755,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       timeframes: {
         ...prev.timeframes,
         [tf]: {
-          ...prev.timeframes[tf],
+          ...(prev.timeframes[tf] || createEmptyTimeframeData(tf)),
           isSaved: false,
         },
       },
@@ -744,6 +817,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         [tf]: {
           ...empty,
           overallBias: prev.timeframes[tf]?.overallBias || '',
+          biasMode: prev.timeframes[tf]?.biasMode,
           isSaved: false,
         },
       },
@@ -763,7 +837,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         timeframes: {
           ...prev.timeframes,
           [tf]: {
-            ...prev.timeframes[tf],
+            ...(prev.timeframes[tf] || createEmptyTimeframeData(tf)),
             chartImageId: newId,
           },
         },
@@ -783,7 +857,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         timeframes: {
           ...prev.timeframes,
           [tf]: {
-            ...prev.timeframes[tf],
+            ...(prev.timeframes[tf] || createEmptyTimeframeData(tf)),
             chartImageId: undefined,
           },
         },
@@ -1020,7 +1094,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
     const effectiveTitle = overrideTitle !== undefined ? overrideTitle : (latestData.title || '');
     const cleanTitle = effectiveTitle.trim();
 
-    // Ensure all timeframes exist and have full structure
+    // Ensure core timeframes exist and preserve all extended/hidden/unrecognized keys
     const cleanTimeframes = { ...latestData.timeframes };
     for (const tf of TIMEFRAME_ORDER) {
       if (!cleanTimeframes[tf]) {
@@ -1074,11 +1148,15 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       majorLiquidityWatchlist: latestData.majorLiquidityWatchlist || '',
       supplyDemandLevels: latestData.supplyDemandLevels || [],
       openingCandles: finalOpeningCandles,
+      retailStrategies: latestData.retailStrategies || [],
       scenarios: latestData.scenarios || [],
       // Avoid duplicating or double-counting recorded trade history in Save as New
       trades: isSaveAsNew ? [] : (latestData.trades || []),
       overallNotes: latestData.overallNotes || '',
       visibilityConfig: activeVisibility,
+      focusConfig: latestData.focusConfig
+        ? deepClone(latestData.focusConfig)
+        : undefined,
       updatedAt: now,
       createdAt: effectiveCreatedAt,
       status: effectiveStatus,
@@ -1349,7 +1427,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
     }
   };
 
-  // Save Template (Phase 3: includes timeframes, OC levels, notes, scenarios; excludes executed trades)
+  // Save Template (Phase 3: includes timeframes, OC levels, retail strategies, notes, scenarios; excludes executed trades)
   const handleSaveTemplate = async (templateName: string) => {
     const latest = dataRef.current || data;
     const tmplId = `tmpl_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -1369,6 +1447,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         majorLiquidityWatchlist: latest.majorLiquidityWatchlist || '',
         supplyDemandLevels: JSON.parse(JSON.stringify(latest.supplyDemandLevels || [])),
         openingCandles: JSON.parse(JSON.stringify(latest.openingCandles || [])),
+        retailStrategies: JSON.parse(JSON.stringify(latest.retailStrategies || [])),
         scenarios: (latest.scenarios || []).map((s) => ({
           ...s,
           id: `scn_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
@@ -1377,6 +1456,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         })),
         overallNotes: latest.overallNotes || '',
         visibilityConfig: activeVisibility,
+        focusConfig: latest.focusConfig ? deepClone(latest.focusConfig) : undefined,
       },
     };
     await saveTemplate(tmpl);
@@ -1409,6 +1489,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         majorLiquidityWatchlist: latest.majorLiquidityWatchlist || '',
         supplyDemandLevels: JSON.parse(JSON.stringify(latest.supplyDemandLevels || [])),
         openingCandles: JSON.parse(JSON.stringify(latest.openingCandles || [])),
+        retailStrategies: JSON.parse(JSON.stringify(latest.retailStrategies || [])),
         scenarios: (latest.scenarios || []).map((s) => ({
           ...s,
           id: s.id || `scn_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
@@ -1417,6 +1498,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         })),
         overallNotes: latest.overallNotes || '',
         visibilityConfig: activeVisibility,
+        focusConfig: latest.focusConfig ? deepClone(latest.focusConfig) : undefined,
       },
     };
 
@@ -1459,23 +1541,38 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       const dateStr = formatDateInTimezone(now, tz);
       const timeStr = formatTimeInTimezone(now, tz);
 
-      const templatedScenarios = (template.data.scenarios || []).map((s, idx) => ({
-        ...deepClone(s),
-        id: `scn_${now.getTime()}_${Math.random().toString(36).substring(2, 9)}_${idx}`,
+      const scenarioIdMap = new Map<string, string>();
+      const templatedScenarios = (template.data.scenarios || []).map((s, idx) => {
+        const nextId = `scn_${now.getTime()}_${Math.random().toString(36).substring(2, 9)}_${idx}`;
+        if (s.id) scenarioIdMap.set(s.id, nextId);
+        return {
+          ...deepClone(s),
+          id: nextId,
+          createdAt: now.getTime(),
+          updatedAt: now.getTime(),
+        };
+      });
+
+      const templatedRetailStrategies = (template.data.retailStrategies || []).map((r, idx) => ({
+        ...deepClone(r),
+        id: `rs_${now.getTime()}_${Math.random().toString(36).substring(2, 9)}_${idx}`,
+        relatedScenarioId: r.relatedScenarioId
+          ? scenarioIdMap.get(r.relatedScenarioId) || r.relatedScenarioId
+          : undefined,
         createdAt: now.getTime(),
         updatedAt: now.getTime(),
       }));
 
-      // Ensure all 8 timeframes exist with safe defaults
+      // Preserve all template timeframe keys (core + extended + any unknown legacy keys)
       const rawTfs = template.data.timeframes || {};
-      const templatedTfs = {} as Record<TimeframeId, TimeframeData>;
-      for (const tf of TIMEFRAME_ORDER) {
+      const templatedTfs = deepClone(rawTfs) as Record<string, TimeframeData>;
+      for (const tf of ALL_TIMEFRAME_ORDER) {
         if (rawTfs[tf]) {
           templatedTfs[tf] = {
             ...createEmptyTimeframeData(tf),
             ...deepClone(rawTfs[tf]),
           };
-        } else {
+        } else if ((TIMEFRAME_ORDER as TimeframeId[]).includes(tf)) {
           templatedTfs[tf] = createEmptyTimeframeData(tf);
         }
       }
@@ -1483,6 +1580,19 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       const normalizedVis = normalizeWorkspaceVisibilityConfig(
         template.data.visibilityConfig || activeVisibility
       );
+
+      const templatedFocusConfig = template.data.focusConfig
+        ? {
+            ...normalizeStructureFocusConfig(template.data.focusConfig, templatedTfs as AnalysisData['timeframes']),
+            linkedScenarioId: template.data.focusConfig.linkedScenarioId
+              ? scenarioIdMap.get(template.data.focusConfig.linkedScenarioId) || ''
+              : '',
+            areaCheckedManually: mode === 'start_new' ? false : Boolean(template.data.focusConfig.areaCheckedManually),
+            areaCheckedAt: mode === 'start_new' ? undefined : template.data.focusConfig.areaCheckedAt,
+            areaCheckedLabel: mode === 'start_new' ? undefined : template.data.focusConfig.areaCheckedLabel,
+            areaEvidenceKey: mode === 'start_new' ? undefined : template.data.focusConfig.areaEvidenceKey,
+          }
+        : undefined;
 
       let nextAnalysis: AnalysisData;
 
@@ -1505,17 +1615,19 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           timezone: tz,
           session: template.data.session || 'London',
           analysisTiming: template.data.analysisTiming || 'On time',
-          timeframes: templatedTfs,
+          timeframes: templatedTfs as AnalysisData['timeframes'],
           crossedLiquidity: [...(template.data.crossedLiquidity || [])],
           majorLiquidityWatchlist: template.data.majorLiquidityWatchlist || '',
           supplyDemandLevels: deepClone(template.data.supplyDemandLevels || []),
           openingCandles: template.data.openingCandles
             ? deepClone(template.data.openingCandles)
             : [],
+          retailStrategies: templatedRetailStrategies,
           scenarios: templatedScenarios,
           trades: [],
           overallNotes: template.data.overallNotes || '',
           visibilityConfig: normalizedVis,
+          focusConfig: templatedFocusConfig,
           createdAt: now.getTime(),
           updatedAt: now.getTime(),
         };
@@ -1523,6 +1635,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         setIsBoundToReport(false);
         isBoundRef.current = false;
         lastSavedSnapshotRef.current = '';
+        setLastImportUndo(null);
         onEditingExistingChange?.(false);
         onBoundReportChange?.(false, undefined);
       } else {
@@ -1534,16 +1647,18 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           timezone: tz,
           session: template.data.session || currentLatest.session || 'London',
           analysisTiming: template.data.analysisTiming || currentLatest.analysisTiming || 'On time',
-          timeframes: templatedTfs,
+          timeframes: templatedTfs as AnalysisData['timeframes'],
           crossedLiquidity: [...(template.data.crossedLiquidity || [])],
           majorLiquidityWatchlist: template.data.majorLiquidityWatchlist || '',
           supplyDemandLevels: deepClone(template.data.supplyDemandLevels || []),
           openingCandles: template.data.openingCandles
             ? deepClone(template.data.openingCandles)
             : [],
+          retailStrategies: templatedRetailStrategies,
           scenarios: templatedScenarios,
           overallNotes: template.data.overallNotes || '',
           visibilityConfig: normalizedVis,
+          focusConfig: templatedFocusConfig || currentLatest.focusConfig,
           updatedAt: now.getTime(),
         };
       }
@@ -1551,9 +1666,10 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       draftVersionRef.current++;
       prevConfirmedAlignedRef.current = areRequiredTimeframesConfirmedAligned(
         nextAnalysis.timeframes,
-        enabledTimeframes
+        getAlignmentTimeframes(normalizedVis)
       ).aligned;
       setAlignmentCelebrationBanner(null);
+      setReportHydrationSeq((s) => s + 1);
       dataRef.current = nextAnalysis;
       setData(nextAnalysis);
       onAnalysisDataChangeRef.current?.(nextAnalysis);
@@ -1607,8 +1723,18 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
     pendingSaveIdRef.current = null;
     const defaultPair = getEnabledInstrumentSymbols(instrumentsConfig)[0] || 'XAUUSD';
     const fresh = createInitialAnalysisData(defaultPair, activeVisibility);
+    const defaultMode = featurePreferences.defaultTimeframeBiasMode === 'manual' ? 'manual' : 'auto';
+    for (const tf of ALL_TIMEFRAME_ORDER) {
+      if (fresh.timeframes[tf] || (TIMEFRAME_ORDER as TimeframeId[]).includes(tf) || activeVisibility.timeframes?.[tf]) {
+        fresh.timeframes[tf] = {
+          ...(fresh.timeframes[tf] || createEmptyTimeframeData(tf)),
+          biasMode: defaultMode,
+        };
+      }
+    }
     prevConfirmedAlignedRef.current = false;
     setAlignmentCelebrationBanner(null);
+    setLastImportUndo(null);
     dataRef.current = fresh;
     setData(fresh);
     setIsBoundToReport(false);
@@ -1682,14 +1808,47 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           />
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <button
-            type="button"
-            onClick={() => setIsLoadTemplateOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-app-main bg-app-field border border-app hover:bg-app-main rounded transition-colors cursor-pointer"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-emerald-theme" />
-            Load Template
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setIsLoadTemplateOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-app-main bg-app-field border border-app hover:bg-app-main rounded transition-colors cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-emerald-theme" />
+              Load Template
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsDocumentImportOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-app-main bg-app-field border border-app hover:bg-app-main rounded transition-colors cursor-pointer"
+            >
+              <FileUp className="w-3.5 h-3.5 text-emerald-theme" />
+              Import PDF / Image
+            </button>
+            {lastImportUndo && (
+              <button
+                type="button"
+                onClick={() => {
+                  const latest = dataRef.current || data;
+                  const reverted = undoLastImportFromDraft(latest, lastImportUndo);
+                  const revertedFile = lastImportUndo.fileName;
+                  setLastImportUndo(null);
+                  draftVersionRef.current++;
+                  dataRef.current = reverted;
+                  setData(reverted);
+                  triggerAutosave(reverted);
+                  onAnalysisDataChangeRef.current?.(reverted);
+                  const msg = `Undid last import from "${revertedFile}" (unrelated subsequent edits preserved).`;
+                  setSaveNotice(msg);
+                  setTimeout(() => setSaveNotice((prev) => (prev === msg ? null : prev)), 4500);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 hover:bg-amber-100 rounded transition-colors cursor-pointer"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                Undo Last Import
+              </button>
+            )}
+          </div>
           {data.templateId && (
             <span className="text-[11px] text-app-secondary">
               Template attached
@@ -1697,6 +1856,47 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Expandable Structure Focus Section (immediately below Title + Load Template + Import block) */}
+      {featurePreferences.showStructureFocus !== false && (
+        <>
+          <StructureFocusSection
+            data={data}
+            defaultOpen={Boolean(featurePreferences.openStructureFocusByDefault)}
+            isAnimationPaused={isAnimationPaused}
+            reportSessionKey={`${data.id || 'draft'}::${reportHydrationSeq}`}
+            onUpdateFocusConfig={(updater) =>
+              updateAnalysis((prev) => ({
+                ...prev,
+                focusConfig: updater(normalizeStructureFocusConfig(prev.focusConfig, prev.timeframes)),
+              }))
+            }
+            onNavigateToField={(tf, field) => {
+              if (!enabledTimeframes.includes(tf)) {
+                const msg = `${getTimeframeDisplayLabel(tf)} is currently hidden in Settings -> Workspace timeframes. Enable it there to edit its Deep Analysis fields.`;
+                setFocusNavNotice(msg);
+                setTimeout(() => setFocusNavNotice((prev) => (prev === msg ? null : prev)), 4000);
+                return;
+              }
+              setFocusNavNotice(null);
+              setExpandedTimeframes((prev) => ({
+                ...prev,
+                [tf]: true,
+              }));
+              setFocusScrollRequest({
+                timeframe: tf,
+                field,
+                seq: Date.now(),
+              });
+            }}
+          />
+          {focusNavNotice && (
+            <div className="mb-4 px-3 py-2 rounded border border-amber-400/50 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-theme">
+              {focusNavNotice}
+            </div>
+          )}
+        </>
+      )}
 
       {/* 2. Metadata and Timestamps */}
       {activeVisibility.otherSections.metadataAndTimestamps !== false && (
@@ -1812,8 +2012,13 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             )}
           </div>
           <div>
-            <div className="text-xs font-bold uppercase tracking-wider text-app-secondary">
-              Overall Alignment
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-bold uppercase tracking-wider text-app-secondary">
+                Overall Alignment
+              </span>
+              <span className="text-[11px] text-app-secondary tabular-nums">
+                ({alignmentTimeframes.length} selected for alignment · default 8)
+              </span>
             </div>
             <div className="text-base sm:text-lg font-extrabold text-app-main flex items-center gap-2">
               <span>{alignment.label}</span>
@@ -1826,10 +2031,11 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap">
           {enabledTimeframes.map((tf) => {
             const b = data.timeframes[tf]?.overallBias;
+            const inAlignScope = alignmentTimeframes.includes(tf);
             return (
               <span
                 key={tf}
-                title={`${tf}: ${b || 'Not selected'}`}
+                title={`${getTimeframeDisplayLabel(tf)}: ${b || 'Not selected'}${inAlignScope ? ' (in alignment scope)' : ' (excluded from alignment)'}`}
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border ${
                   b === 'Bullish'
                     ? 'bg-emerald-pale text-bullish border-emerald-500/40'
@@ -1838,9 +2044,9 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                     : b === 'Neutral'
                     ? 'bg-slate-200 dark:bg-slate-700 text-app-main border-slate-300 dark:border-slate-600'
                     : 'bg-app-field text-app-secondary border-app'
-                }`}
+                } ${!inAlignScope ? 'opacity-75 border-dashed' : ''}`}
               >
-                <span className="font-bold">{tf}:</span>
+                <span className="font-bold">{getTimeframeDisplayLabel(tf)}:</span>
                 <span className="font-semibold">{b || '—'}</span>
               </span>
             );
@@ -1854,7 +2060,9 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           role="status"
           aria-live="polite"
           data-testid="alignment-celebration-banner"
-          className={`mb-5 p-3.5 sm:p-4 rounded-lg border shadow-xs flex items-start justify-between gap-3 animate-in fade-in duration-200 motion-reduce:animate-none ${
+          className={`mb-5 p-3.5 sm:p-4 rounded-lg border shadow-xs flex items-start justify-between gap-3 ${
+            isAnimationPaused ? '' : 'animate-in fade-in duration-200 motion-reduce:animate-none'
+          } ${
             alignmentCelebrationBanner.bias === 'Bullish'
               ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-500/50 text-emerald-950 dark:text-emerald-100'
               : 'bg-rose-50 dark:bg-rose-950/35 border-rose-500/50 text-rose-950 dark:text-rose-100'
@@ -1909,7 +2117,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                 timeframe={tf}
                 data={data.timeframes[tf] || createEmptyTimeframeData(tf)}
                 allTimeframes={data.timeframes}
-                isExpanded={expandedTimeframes[tf]}
+                isExpanded={Boolean(expandedTimeframes[tf])}
                 onToggleExpand={() => toggleTimeframeExpand(tf)}
                 onChangeOverallBias={(b) => handleOverallBiasChange(tf, b)}
                 onUpdateField={(updater) => handleUpdateDeepTimeframe(tf, updater)}
@@ -1926,6 +2134,10 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                 onLevelDraftChange={(levelDraft) => handleLevelDraftChange(tf, levelDraft)}
                 openingCandles={data.openingCandles || []}
                 crossedLiquidity={data.crossedLiquidity || []}
+                showAutoManualBiasControls={featurePreferences.showAutoManualBiasControls !== false}
+                isAnimationPaused={isAnimationPaused}
+                reportSessionKey={`${data.id || 'draft'}::${reportHydrationSeq}`}
+                focusScrollRequest={focusScrollRequest}
               />
             </React.Fragment>
           );
@@ -1964,6 +2176,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           />
           <SupplyDemandSection
             levels={data.supplyDemandLevels || []}
+            enabledTimeframes={enabledTimeframes}
             onAddLevel={handleAddSDLevel}
             onUpdateLevel={handleUpdateSDLevel}
             onRemoveLevel={handleRemoveSDLevel}
@@ -2207,6 +2420,28 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         </>
       )}
 
+      {/* Optional Retail Strategy Section — immediately above Overall Notes */}
+      {activeVisibility.otherSections.retailStrategy !== false && (
+        <>
+          <div
+            className="border-t-[3px] border-slate-300 dark:border-slate-700/80 my-7 rounded-full"
+            role="separator"
+            aria-orientation="horizontal"
+          />
+          <RetailStrategySection
+            entries={data.retailStrategies || []}
+            pair={data.pair || 'XAUUSD'}
+            enabledTimeframes={enabledTimeframes}
+            scenarios={data.scenarios || []}
+            onChange={(updated) =>
+              updateAnalysis((prev) => ({ ...prev, retailStrategies: updated }))
+            }
+            onViewImage={handleViewImage}
+            userId={user?.id}
+          />
+        </>
+      )}
+
       {/* Overall Notes */}
       {activeVisibility.otherSections.overallNotes !== false && (
         <>
@@ -2245,10 +2480,74 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           />
           <PlannedScenariosSection
             scenarios={data.scenarios || []}
+            trades={data.trades || []}
+            scenarioView={featurePreferences.scenarioView}
+            scenarioSortMode={featurePreferences.scenarioSortMode}
             onChange={(updatedScenarios) =>
-              updateAnalysis((prev) => ({ ...prev, scenarios: updatedScenarios }))
+              updateAnalysis((prev) => ({
+                ...prev,
+                scenarios: updatedScenarios,
+                focusConfig: prev.focusConfig
+                  ? reconcileFocusConfigWithScenarios(prev.focusConfig, updatedScenarios)
+                  : prev.focusConfig,
+              }))
             }
             onSaveScenario={handleSaveScenarioDirectly}
+            onTakenScenario={(scenario) => {
+              const latest = dataRef.current || data;
+              const bound = Boolean(
+                isBoundRef.current ||
+                  isEditingExistingReport ||
+                  (latest.originalId && latest.originalId !== 'active_draft' && latest.originalId !== 'draft')
+              );
+              if (!bound) {
+                setScenarioTradeNotice(
+                  'Save this analysis report first before recording an executed trade. Saving binds this trade directly to your report.'
+                );
+                return;
+              }
+              const linked = (latest.trades || []).filter((t) => t.scenarioId === scenario.id);
+              setScenarioTradeNotice(null);
+              if (linked.length > 0) {
+                setEditingScenarioTrade(linked[0]);
+                setTakeTradeScenarioTarget(scenario);
+              } else {
+                setEditingScenarioTrade(null);
+                setTakeTradeScenarioTarget(scenario);
+              }
+            }}
+            onViewScenarioTrades={(scenario) => {
+              const latest = dataRef.current || data;
+              const linked = (latest.trades || []).filter((t) => t.scenarioId === scenario.id);
+              if (linked.length > 0) {
+                setEditingScenarioTrade(linked[0]);
+                setTakeTradeScenarioTarget(scenario);
+              }
+            }}
+            onUpdateScenarioOutcome={async (tradeId, outcome: TradeOutcome) => {
+              const now = Date.now();
+              const closedDate = outcome === 'Open' ? undefined : new Date().toISOString().slice(0, 10);
+              const closedTime =
+                outcome === 'Open'
+                  ? undefined
+                  : new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+              updateAnalysis((prev) => ({
+                ...prev,
+                trades: (prev.trades || []).map((t) =>
+                  t.id === tradeId
+                    ? {
+                        ...t,
+                        outcome,
+                        closedAt: outcome === 'Open' ? undefined : t.closedAt || now,
+                        closedDate: outcome === 'Open' ? undefined : t.closedDate || closedDate,
+                        closedTime: outcome === 'Open' ? undefined : t.closedTime || closedTime,
+                        updatedAt: now,
+                      }
+                    : t
+                ),
+                updatedAt: now,
+              }));
+            }}
             onCopyToLive={async (scenario) => {
               const latest = dataRef.current || data;
               await copyScenarioToLiveWorkspace({
@@ -2269,6 +2568,19 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             userId={user?.id}
           />
         </>
+      )}
+
+      {scenarioTradeNotice && (
+        <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700 text-xs font-medium text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
+          <span>{scenarioTradeNotice}</span>
+          <button
+            type="button"
+            onClick={() => setScenarioTradeNotice(null)}
+            className="text-amber-700 dark:text-amber-300 hover:opacity-80 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       )}
 
       {copyToLiveBanner && (
@@ -2626,6 +2938,152 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         onReviewLatest={handleReviewLatest}
         isSaving={isSavingReport}
         conflictState={modifyConflictState}
+      />
+
+      {/* Record / Edit Trade from Planned Scenario on a Bound Report */}
+      {takeTradeScenarioTarget && (
+        <TakeTradeModal
+          isOpen={Boolean(takeTradeScenarioTarget)}
+          onClose={() => {
+            setTakeTradeScenarioTarget(null);
+            setEditingScenarioTrade(null);
+          }}
+          report={{
+            ...(data as SavedReport),
+            id: data.originalId && data.originalId !== 'active_draft' && data.originalId !== 'draft'
+              ? data.originalId
+              : data.id,
+            status: isEditingExistingReport ? 'Modified' : 'Original',
+          }}
+          tradeToEdit={editingScenarioTrade}
+          scenarioView={featurePreferences.scenarioView}
+          existingScenarioTradesCount={
+            (data.trades || []).filter((t) => t.scenarioId === takeTradeScenarioTarget.id).length
+          }
+          onAddAnotherTradeForScenario={() => {
+            setEditingScenarioTrade(null);
+          }}
+          initialTradeDraft={
+            editingScenarioTrade
+              ? undefined
+              : {
+                  selectedScenarioId: takeTradeScenarioTarget.id,
+                  direction:
+                    takeTradeScenarioTarget.direction === 'Buy' ||
+                    takeTradeScenarioTarget.direction === 'Sell'
+                      ? takeTradeScenarioTarget.direction
+                      : 'Buy',
+                  session: data.session || 'London',
+                  timeframeTaken: '5M',
+                  entryPrice: '',
+                  stopLoss: '',
+                  takeProfit: '',
+                  exitPrice: '',
+                  riskReward: '',
+                  outcome: 'Open',
+                  rulesFollowed: true,
+                  tradeDate: data.date || new Date().toISOString().slice(0, 10),
+                  tradeTime:
+                    data.time ||
+                    new Date().toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                      hour12: false,
+                    }),
+                  notes: `Trade executed on ${takeTradeScenarioTarget.label || 'Scenario'}: ${
+                    takeTradeScenarioTarget.description || ''
+                  }`,
+                }
+          }
+          userId={user?.id}
+          onSaveTrade={async (savedTrade) => {
+            const now = Date.now();
+            const currentLatest = dataRef.current || data;
+            const currentTrades = currentLatest.trades || [];
+            const exists = currentTrades.some((t) => t.id === savedTrade.id);
+            const updatedTrades = exists
+              ? currentTrades.map((t) => (t.id === savedTrade.id ? savedTrade : t))
+              : [savedTrade, ...currentTrades];
+            const updatedScenarios = (currentLatest.scenarios || []).map((sc) =>
+              sc.id === (savedTrade.scenarioId || takeTradeScenarioTarget.id)
+                ? { ...sc, executionStatus: 'Taken' as const, updatedAt: now }
+                : sc
+            );
+            const targetReportId =
+              currentLatest.originalId &&
+              currentLatest.originalId !== 'active_draft' &&
+              currentLatest.originalId !== 'draft'
+                ? currentLatest.originalId
+                : currentLatest.id;
+            const existingDisk = await getReportById(targetReportId);
+            if (existingDisk) {
+              const savedDisk = await saveReport({
+                ...existingDisk,
+                trades: updatedTrades,
+                scenarios: (existingDisk.scenarios || []).map((sc) =>
+                  sc.id === (savedTrade.scenarioId || takeTradeScenarioTarget.id)
+                    ? { ...sc, executionStatus: 'Taken' as const, updatedAt: now }
+                    : sc
+                ),
+                updatedAt: now,
+              });
+              updateAnalysis((prev) => ({
+                ...prev,
+                trades: updatedTrades,
+                scenarios: updatedScenarios,
+                revision: savedDisk.revision,
+                sourceRevision: savedDisk.revision || prev.sourceRevision,
+                updatedAt: now,
+              }));
+              lastSavedSnapshotRef.current = normalizeReportForContentComparison({
+                ...currentLatest,
+                trades: updatedTrades,
+                scenarios: updatedScenarios,
+              });
+              if (user) {
+                uploadReportToCloud(user.id, savedDisk).catch(() => {});
+              }
+            } else {
+              updateAnalysis((prev) => ({
+                ...prev,
+                trades: updatedTrades,
+                scenarios: updatedScenarios,
+                updatedAt: now,
+              }));
+            }
+            setTakeTradeScenarioTarget(null);
+            setEditingScenarioTrade(null);
+          }}
+        />
+      )}
+
+      {/* Document Import Wizard Modal (PDF / Image) */}
+      <DocumentImportModal
+        isOpen={isDocumentImportOpen}
+        onClose={() => setIsDocumentImportOpen(false)}
+        currentDraft={data}
+        visibilityConfig={activeVisibility}
+        instrumentsConfig={instrumentsConfig}
+        userId={user?.id}
+        onApplyToDraft={async ({ nextDraft, undoRecord, appliedCount, hiddenAppliedCount, fileName }) => {
+          setLastImportUndo(undoRecord);
+          draftVersionRef.current++;
+          dataRef.current = nextDraft;
+          setData(nextDraft);
+          onAnalysisDataChangeRef.current?.(nextDraft);
+          await saveDraft(nextDraft).catch(() => {});
+          if (user) {
+            uploadDraftToCloud(user.id, nextDraft).catch(() => {});
+          }
+          setReportHydrationSeq((s) => s + 1);
+          const msg = `Imported ${appliedCount} field${appliedCount === 1 ? '' : 's'} from "${fileName}" into draft${
+            hiddenAppliedCount > 0 ? ` (${hiddenAppliedCount} hidden section/timeframe kept in draft)` : ''
+          }.`;
+          setAutosaveStatus(msg);
+          setSaveNotice(msg);
+          setTimeout(() => setSaveNotice((prev) => (prev === msg ? null : prev)), 5000);
+        }}
       />
 
       {/* Review Latest Report Modal during concurrency conflict (inspects disk version without losing draft) */}

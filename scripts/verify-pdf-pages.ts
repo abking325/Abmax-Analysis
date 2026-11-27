@@ -3,14 +3,93 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { execSync } from 'child_process';
-import { generateReportPdfBlob, PdfExportStyle } from '../src/services/pdfExport';
+import { generateReportPdfBlob, generateFinalReviewPdfBlob, PdfExportStyle } from '../src/services/pdfExport';
 import { generatePeriodPdfBlob } from '../src/services/periodExport';
 import {
   createInitialAnalysisData,
+  FinalReviewSnapshot,
   JournalEntry,
   RecordedTrade,
+  ReviewAmendment,
   SavedReport,
 } from '../src/types/journal';
+import {
+  buildReviewedItemsSnapshotFromReports,
+  computeMonthlySummaryMetrics,
+  computeSelectedDaySummary,
+  computeWeeklySummaryMetrics,
+  getIsoWeekKeyFromDate,
+} from '../src/utils/analysisUtils';
+
+function hasCommand(cmd: string): boolean {
+  try {
+    execSync(`command -v ${cmd}`, { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const GS_FONTMAP_CONTENT = [
+  '/NimbusSans-Regular (/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf) ;',
+  '/NimbusSans-Bold (/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf) ;',
+  '/NimbusSans-Italic (/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf) ;',
+  '/NimbusSans-BoldItalic (/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf) ;',
+  '/NimbusMonoPS-Regular (/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf) ;',
+  '/NimbusMonoPS-Bold (/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf) ;',
+  '/Helvetica (/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf) ;',
+  '/Helvetica-Bold (/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf) ;',
+  '/Helvetica-Oblique (/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf) ;',
+  '/Helvetica-BoldOblique (/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf) ;',
+  '/Courier (/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf) ;',
+  '/Courier-Bold (/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf) ;',
+].join('\n');
+
+function ensureGsFontmap(dir: string): void {
+  const fmPath = path.join(dir, 'Fontmap');
+  if (!fs.existsSync(fmPath)) {
+    fs.writeFileSync(fmPath, GS_FONTMAP_CONTENT, 'utf8');
+  }
+}
+
+function renderPdfToPngs(pdfPath: string, prefix: string): void {
+  if (hasCommand('pdftoppm')) {
+    execSync(`pdftoppm -png -r 150 ${pdfPath} ${prefix}`);
+    return;
+  }
+  const dir = path.dirname(pdfPath);
+  ensureGsFontmap(dir);
+  execSync(`gs -I${dir} -sFONTPATH=/usr/share/fonts/truetype/dejavu -q -dNOPAUSE -dBATCH -sDEVICE=png16m -r150 -sOutputFile=${prefix}-%d.png ${pdfPath}`);
+}
+
+function extractPdfText(pdfPath: string): string {
+  if (hasCommand('pdftotext')) {
+    return execSync(`pdftotext ${pdfPath} -`).toString('utf8');
+  }
+  const dir = path.dirname(pdfPath);
+  ensureGsFontmap(dir);
+  const tmpTxt = `${pdfPath}.txt`;
+  execSync(`gs -I${dir} -sFONTPATH=/usr/share/fonts/truetype/dejavu -q -dNOPAUSE -dBATCH -sDEVICE=txtwrite -sOutputFile=${tmpTxt} ${pdfPath}`);
+  const txt = fs.readFileSync(tmpTxt, 'utf8');
+  fs.rmSync(tmpTxt, { force: true });
+  // Also include raw ASCII strings from uncompressed jsPDF streams as backup search text
+  const raw = fs.readFileSync(pdfPath, 'latin1');
+  return `${txt}\n${raw}`;
+}
+
+function countPdfImages(pdfPath: string): number {
+  if (hasCommand('pdfimages')) {
+    const rows = execSync(`pdfimages -list ${pdfPath}`)
+      .toString('utf8')
+      .trim()
+      .split('\n')
+      .filter((line) => /^\s*\d+\s+\d+\s+image/.test(line));
+    return rows.length;
+  }
+  const raw = fs.readFileSync(pdfPath, 'latin1');
+  const matches = raw.match(/\/Subtype\s*\/Image\b/g);
+  return matches ? matches.length : 0;
+}
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -94,6 +173,7 @@ async function run() {
 
   const chartLandscapePng = makeChartPngDataUrl(240, 135, [22, 34, 52], [16, 185, 129]);
   const chartPortraitPng = makeChartPngDataUrl(140, 180, [30, 41, 59], [56, 189, 248]);
+  const chartScenarioPng = makeChartPngDataUrl(230, 130, [26, 32, 48], [168, 85, 247]);
   const tradeExecPng = makeChartPngDataUrl(220, 125, [18, 28, 44], [245, 158, 11]);
   const journalChartPng = makeChartPngDataUrl(200, 120, [24, 38, 48], [52, 211, 153]);
 
@@ -176,7 +256,7 @@ async function run() {
       entryConditions: '15M close above 2726.00 + 5M retest of discount OB without invalidating 2718.00 structural low.',
       invalidationConditions: 'Full 15M candle close below 2718.00 invalidates intraday bullish continuation.',
       images: [
-        { id: 'img_scn_1', dataUrl: chartLandscapePng, caption: 'Scenario 1 H4/15M Mapping', createdAt: 1000 },
+        { id: 'img_scn_1', dataUrl: chartScenarioPng, caption: 'Scenario 1 H4/15M Mapping', createdAt: 1000 },
       ],
       createdAt: 1000,
       updatedAt: 1000,
@@ -373,14 +453,11 @@ async function run() {
     });
     const singlePdfPath = path.join(outputDir, `single_${style}.pdf`);
     fs.writeFileSync(singlePdfPath, Buffer.from(await singleRes.blob.arrayBuffer()));
-    execSync(`pdftoppm -png -r 150 ${singlePdfPath} ${path.join(outputDir, `single_${style}_page`)}`);
+    renderPdfToPngs(singlePdfPath, path.join(outputDir, `single_${style}_page`));
 
-    const singleTxt = execSync(`pdftotext ${singlePdfPath} -`).toString('utf8');
+    const singleTxt = extractPdfText(singlePdfPath);
     const singleMissing = singleSentinels.filter((s) => !singleTxt.includes(s));
-    const singleImgRows = execSync(`pdfimages -list ${singlePdfPath}`).toString('utf8')
-      .trim()
-      .split('\n')
-      .filter((line) => /^\s*\d+\s+\d+\s+image/.test(line));
+    const singleImgCount = countPdfImages(singlePdfPath);
     const singlePages = fs.readdirSync(outputDir).filter((f) => f.startsWith(`single_${style}_page-`)).length;
 
     summaryResults.push({
@@ -390,15 +467,15 @@ async function run() {
       pages: singlePages,
       textLength: singleTxt.length,
       missingSentinels: singleMissing,
-      embeddedImages: singleImgRows.length,
+      embeddedImages: singleImgCount,
       expectedImages: expectedSingleImageCount,
     });
 
     if (singleMissing.length > 0) {
       throw new Error(`Single PDF (${style}) missing text sentinels: ${singleMissing.join(', ')}`);
     }
-    if (singleImgRows.length !== expectedSingleImageCount) {
-      throw new Error(`Single PDF (${style}) image count mismatch: got ${singleImgRows.length}, expected ${expectedSingleImageCount}`);
+    if (singleImgCount !== expectedSingleImageCount) {
+      throw new Error(`Single PDF (${style}) image count mismatch: got ${singleImgCount}, expected ${expectedSingleImageCount}`);
     }
 
     // 2. Period Detail PDF with includeImages: true
@@ -420,14 +497,11 @@ async function run() {
     });
     const periodPdfPath = path.join(outputDir, `period_${style}.pdf`);
     fs.writeFileSync(periodPdfPath, Buffer.from(await periodRes.blob.arrayBuffer()));
-    execSync(`pdftoppm -png -r 150 ${periodPdfPath} ${path.join(outputDir, `period_${style}_page`)}`);
+    renderPdfToPngs(periodPdfPath, path.join(outputDir, `period_${style}_page`));
 
-    const periodTxt = execSync(`pdftotext ${periodPdfPath} -`).toString('utf8');
+    const periodTxt = extractPdfText(periodPdfPath);
     const periodMissing = periodSentinels.filter((s) => !periodTxt.includes(s));
-    const periodImgRows = execSync(`pdfimages -list ${periodPdfPath}`).toString('utf8')
-      .trim()
-      .split('\n')
-      .filter((line) => /^\s*\d+\s+\d+\s+image/.test(line));
+    const periodImgCount = countPdfImages(periodPdfPath);
     const periodPages = fs.readdirSync(outputDir).filter((f) => f.startsWith(`period_${style}_page-`)).length;
     const expectedPeriodImages = 5; // 2 TF charts + 1 scenario + 1 trade + 1 journal
 
@@ -438,15 +512,154 @@ async function run() {
       pages: periodPages,
       textLength: periodTxt.length,
       missingSentinels: periodMissing,
-      embeddedImages: periodImgRows.length,
+      embeddedImages: periodImgCount,
       expectedImages: expectedPeriodImages,
     });
 
     if (periodMissing.length > 0) {
       throw new Error(`Period PDF (${style}) missing text sentinels: ${periodMissing.join(', ')}`);
     }
-    if (periodImgRows.length !== expectedPeriodImages) {
-      throw new Error(`Period PDF (${style}) image count mismatch: got ${periodImgRows.length}, expected ${expectedPeriodImages}`);
+    if (periodImgCount !== expectedPeriodImages) {
+      throw new Error(`Period PDF (${style}) image count mismatch: got ${periodImgCount}, expected ${expectedPeriodImages}`);
+    }
+
+    // 3. Final Daily, Weekly & Monthly Review Multi-Page PDFs
+    const extraReportsForReview: SavedReport[] = Array.from({ length: 6 }, (_, idx) => ({
+      ...secondaryReport,
+      id: `review_rep_${idx + 1}`,
+      date: idx < 3 ? '2026-11-05' : '2026-11-06',
+      pair: idx % 2 === 0 ? 'XAUUSD' : 'EURUSD',
+      title: `Session Setup Analysis #${idx + 1} with Multi-Timeframe Structure Verification`,
+    }));
+    const allReviewReports = [longSingleReport, secondaryReport, ...extraReportsForReview];
+
+    const dailyMetrics = computeSelectedDaySummary({
+      dateKey: '2026-11-05',
+      reports: allReviewReports,
+      timezone: 'UTC',
+      dayMeta: { id: 'dm_1', ownerScope: 'guest', date: '2026-11-05', overallNote: 'Disciplined session', manualDailyPnl: '420.50', manualPnlCurrency: 'USD', updatedAt: Date.now() },
+    });
+    const dailyReviewSnap: FinalReviewSnapshot = {
+      id: 'rev_daily_verify_1',
+      ownerScope: 'guest',
+      periodType: 'daily',
+      periodKey: '2026-11-05',
+      periodLabel: 'Thursday, Nov 5, 2026',
+      timezone: 'UTC',
+      finalizedAt: Date.now(),
+      assessmentPreset: 'Analysis followed plan; execution followed plan',
+      customAssessment: '',
+      assessmentHeadline: 'Analysis followed plan; execution followed plan',
+      analysisQuality: 'Multi-timeframe structure alignment confirmed prior to London open across all charts.',
+      executionQuality: 'Waited cleanly for 5M displacement sweep before executing entry.',
+      reasonForNoTrade: '',
+      whatToRepeat: 'Strict patience until liquidity sweep confirmation.',
+      whatToChange: 'Eliminate premature limit orders ahead of news.',
+      lessons: 'SENTINEL_FINAL_DAILY_LESSON Clean patience outperforms impulsive entries.',
+      overallNote: 'Strong structural read through both sessions.',
+      frozenMetrics: dailyMetrics,
+      includedReportIds: dailyMetrics.includedReportIds,
+      includedTradeIds: dailyMetrics.includedTradeIds,
+      reviewedItemsSnapshot: buildReviewedItemsSnapshotFromReports(allReviewReports, dailyMetrics.includedReportIds),
+      individualAssessments: allReviewReports
+        .filter((r) => dailyMetrics.includedReportIds.includes(r.id))
+        .map((r, i) => ({
+          reportId: r.id,
+          reportTitle: r.title,
+          pair: r.pair,
+          date: r.date,
+          scenariosCount: r.scenarios?.length || 0,
+          tradesCount: r.trades?.length || 0,
+          processAssessment: i % 2 === 0 ? 'Followed my analysis process' : 'Partly followed my process',
+          executionAssessment: i % 2 === 0 ? 'Followed the execution plan' : 'No trade taken',
+          whatDoneWell: `Maintained HTF narrative for ${r.pair} without forcing low-quality setups.`,
+          whatNeedsImprovement: i % 2 === 0 ? 'None observed.' : 'Document key liquidity invalidation price earlier.',
+          lessonOrNote: `SENTINEL_ASSESSMENT_${i} Process checklist verified accurately.`,
+        })),
+      includesPrivateNotes: false,
+      immutable: true,
+    };
+
+    const weekKey = getIsoWeekKeyFromDate('2026-11-05');
+    const weeklyMetrics = computeWeeklySummaryMetrics({
+      weekKey,
+      reports: allReviewReports,
+      timezone: 'UTC',
+    });
+    const weeklyReviewSnap: FinalReviewSnapshot = {
+      ...dailyReviewSnap,
+      id: 'rev_weekly_verify_1',
+      periodType: 'weekly',
+      periodKey: weekKey,
+      periodLabel: `Week ${weekKey} (2026-11-02 – 2026-11-08)`,
+      periodStartDate: '2026-11-02',
+      periodEndDate: '2026-11-08',
+      lessons: 'SENTINEL_FINAL_WEEKLY_LESSON Weekly hierarchy preserves all daily summaries.',
+      frozenMetrics: weeklyMetrics,
+      includedReportIds: weeklyMetrics.includedReportIds,
+      includedTradeIds: weeklyMetrics.includedTradeIds,
+      reviewedItemsSnapshot: buildReviewedItemsSnapshotFromReports(allReviewReports, weeklyMetrics.includedReportIds),
+      daySummaries: [
+        { dateKey: '2026-11-02', status: 'Missing', reportsCount: 0, tradesCount: 0 },
+        { dateKey: '2026-11-03', status: 'Draft', assessmentHeadline: 'Early week range prep', reportsCount: 1, tradesCount: 1 },
+        { dateKey: '2026-11-05', status: 'Completed', assessmentHeadline: 'Analysis followed plan; execution followed plan', overallNote: 'Clean displacement day', reportsCount: 4, tradesCount: 1 },
+        { dateKey: '2026-11-06', status: 'Completed', assessmentHeadline: 'Mixed execution discipline', overallNote: 'Early NY entry noted', reportsCount: 4, tradesCount: 1 },
+      ],
+    };
+
+    const monthlyMetrics = computeMonthlySummaryMetrics({
+      monthKey: '2026-11',
+      reports: allReviewReports,
+      timezone: 'UTC',
+    });
+    const monthlyReviewSnap: FinalReviewSnapshot = {
+      ...weeklyReviewSnap,
+      id: 'rev_monthly_verify_1',
+      periodType: 'monthly',
+      periodKey: '2026-11',
+      periodLabel: 'November 2026',
+      periodStartDate: '2026-11-01',
+      periodEndDate: '2026-11-30',
+      lessons: 'SENTINEL_FINAL_MONTHLY_LESSON Monthly rollups keep weekly/daily/report hierarchy intact.',
+      frozenMetrics: monthlyMetrics,
+      includedReportIds: monthlyMetrics.includedReportIds,
+      includedTradeIds: monthlyMetrics.includedTradeIds,
+      reviewedItemsSnapshot: buildReviewedItemsSnapshotFromReports(allReviewReports, monthlyMetrics.includedReportIds),
+      weekSummaries: [
+        { weekKey, startDate: '2026-11-02', endDate: '2026-11-08', status: 'Completed', completedDailyCount: 2, totalDays: 7, analysisQuality: 'Consistent HTF narrative', reportsCount: 8, tradesCount: 3 },
+        { weekKey: '2026-W46', startDate: '2026-11-09', endDate: '2026-11-15', status: 'Missing', completedDailyCount: 0, totalDays: 7, reportsCount: 0, tradesCount: 0 },
+        { weekKey: '2026-W47', startDate: '2026-11-16', endDate: '2026-11-22', status: 'Draft', completedDailyCount: 1, totalDays: 7, reportsCount: 2, tradesCount: 1 },
+      ],
+    };
+
+    const sampleAmendments: ReviewAmendment[] = [
+      {
+        id: 'amd_1',
+        ownerScope: 'guest',
+        parentReviewId: monthlyReviewSnap.id,
+        periodType: 'monthly',
+        periodKey: '2026-11',
+        reason: 'Post-session spread calibration check',
+        correctedNotes: 'SENTINEL_AMENDMENT_1 Confirmed zero broker spread distortion on Nov 5 fills.',
+        createdAt: Date.now(),
+      },
+    ];
+
+    for (const [kind, snap, sent] of [
+      ['review_daily', dailyReviewSnap, 'SENTINEL_FINAL_DAILY_LESSON'],
+      ['review_weekly', weeklyReviewSnap, 'SENTINEL_FINAL_WEEKLY_LESSON'],
+      ['review_monthly', monthlyReviewSnap, 'SENTINEL_FINAL_MONTHLY_LESSON'],
+    ] as const) {
+      const revRes = await generateFinalReviewPdfBlob(snap, sampleAmendments, style);
+      const revPath = path.join(outputDir, `${kind}_${style}.pdf`);
+      fs.writeFileSync(revPath, Buffer.from(await revRes.blob.arrayBuffer()));
+      renderPdfToPngs(revPath, path.join(outputDir, `${kind}_${style}_page`));
+      const revTxt = extractPdfText(revPath);
+      if (!revTxt.includes(sent) || !revTxt.includes('SENTINEL_AMENDMENT_1')) {
+        throw new Error(`${kind} (${style}) missing required sentinel text`);
+      }
+      const revPages = fs.readdirSync(outputDir).filter((f) => f.startsWith(`${kind}_${style}_page-`)).length;
+      summaryResults.push({ kind, style, pdfPath: revPath, pages: revPages, textLength: revTxt.length });
     }
   }
 

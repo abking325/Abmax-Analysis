@@ -10,7 +10,7 @@ import {
   Download,
   AlertTriangle,
 } from 'lucide-react';
-import { SavedReport, ReportPresentationConfig } from '../types/journal';
+import { SavedReport, ReportPresentationConfig, getAlignmentTimeframes } from '../types/journal';
 import { generateReportPdfBlob } from '../services/pdfExport';
 import { sendReportToTelegram, TelegramDeliveryResult } from '../services/telegramService';
 import { useAuth } from '../context/AuthContext';
@@ -177,7 +177,10 @@ export const SendTelegramModal: React.FC<SendTelegramModalProps> = ({
                 </span>
               </div>
               <span className="font-mono text-[11px] text-app-secondary">
-                {calculateOverallAlignment(report.timeframes).label || 'No Alignment'}
+                {calculateOverallAlignment(
+                  report.timeframes,
+                  getAlignmentTimeframes(report.visibilityConfig)
+                ).label || 'No Alignment'}
               </span>
             </div>
             {report.title && (

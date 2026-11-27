@@ -10,15 +10,18 @@ import {
   BookOpen,
 } from 'lucide-react';
 import {
+  ALL_TIMEFRAME_ORDER,
   EmotionalReadiness,
+  getTimeframeDisplayLabel,
   ImageAttachment,
   JournalEntry,
   PlannedRRChoice,
-  PlannedScenario,
   RecordedTrade,
   SavedReport,
+  ScenarioDisplayView,
   SetupValidity,
   StrategySnapshot,
+  TIMEFRAME_ORDER,
   TimeframeId,
   TradingSession,
   TradeOutcome,
@@ -45,6 +48,9 @@ interface TakeTradeModalProps {
   onSaveTrade: (trade: RecordedTrade) => Promise<void>;
   onSavePreparationJournal?: (entry: JournalEntry) => Promise<void>;
   userId?: string | null;
+  scenarioView?: ScenarioDisplayView;
+  existingScenarioTradesCount?: number;
+  onAddAnotherTradeForScenario?: (scenarioId: string) => void;
   initialTradeDraft?: {
     selectedScenarioId: string;
     direction: 'Buy' | 'Sell';
@@ -59,6 +65,8 @@ interface TakeTradeModalProps {
     plannedRRRatio?: string;
     setupValidity?: SetupValidity;
     outcome: TradeOutcome;
+    realizedPnl?: string;
+    pnlCurrency?: string;
     rulesFollowed: boolean;
     notes: string;
     tradeDate: string;
@@ -97,9 +105,15 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
   onSaveTrade,
   onSavePreparationJournal,
   userId,
+  scenarioView = 'classic',
+  existingScenarioTradesCount = 0,
+  onAddAnotherTradeForScenario,
   initialTradeDraft,
   onTradeDraftChange,
 }) => {
+  const isMinimalView = scenarioView === 'minimal';
+  const isDeskView = scenarioView === 'trading_desk';
+  const [showMinimalDetails, setShowMinimalDetails] = useState(false);
   const isEditing = Boolean(tradeToEdit);
   const scenarios = report.scenarios || [];
 
@@ -129,6 +143,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
     initialTradeDraft?.setupValidity || 'Not reviewed'
   );
   const [outcome, setOutcome] = useState<TradeOutcome>(initialTradeDraft?.outcome || 'Open');
+  const [realizedPnl, setRealizedPnl] = useState<string>(initialTradeDraft?.realizedPnl || '');
+  const [pnlCurrency, setPnlCurrency] = useState<string>(initialTradeDraft?.pnlCurrency || '');
   const [rulesFollowed, setRulesFollowed] = useState<boolean>(
     initialTradeDraft?.rulesFollowed !== undefined ? initialTradeDraft.rulesFollowed : true
   );
@@ -186,6 +202,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
         plannedRRRatio,
         setupValidity,
         outcome,
+        realizedPnl,
+        pnlCurrency,
         rulesFollowed,
         notes,
         tradeDate,
@@ -214,6 +232,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
     plannedRRRatio,
     setupValidity,
     outcome,
+    realizedPnl,
+    pnlCurrency,
     rulesFollowed,
     notes,
     tradeDate,
@@ -250,6 +270,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
       setPlannedRRRatio(tradeToEdit.plannedRRRatio || '');
       setSetupValidity(tradeToEdit.setupValidity || 'Not reviewed');
       setOutcome(tradeToEdit.outcome || 'Open');
+      setRealizedPnl(tradeToEdit.realizedPnl || '');
+      setPnlCurrency(tradeToEdit.pnlCurrency || '');
       setRulesFollowed(tradeToEdit.rulesFollowed !== false);
       setNotes(tradeToEdit.notes || '');
       setImages(tradeToEdit.images ? JSON.parse(JSON.stringify(tradeToEdit.images)) : []);
@@ -263,8 +285,33 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
         tradeToEdit.strategySnapshot ? deepClone(tradeToEdit.strategySnapshot) : undefined
       );
     } else if (initialTradeDraft) {
-      // New trade mode with active in-memory draft
-      return;
+      setSelectedScenarioId(initialTradeDraft.selectedScenarioId || 'manual');
+      setDirection(initialTradeDraft.direction || 'Buy');
+      setSession(initialTradeDraft.session || report.session || 'London');
+      setTimeframeTaken(initialTradeDraft.timeframeTaken || '5M');
+      setEntryPrice(initialTradeDraft.entryPrice || '');
+      setStopLoss(initialTradeDraft.stopLoss || '');
+      setTakeProfit(initialTradeDraft.takeProfit || '');
+      setExitPrice(initialTradeDraft.exitPrice || '');
+      setRiskReward(initialTradeDraft.riskReward || '');
+      setPlannedRRChoice(initialTradeDraft.plannedRRChoice || '');
+      setPlannedRRRatio(initialTradeDraft.plannedRRRatio || '');
+      setSetupValidity(initialTradeDraft.setupValidity || 'Not reviewed');
+      setOutcome(initialTradeDraft.outcome || 'Open');
+      setRealizedPnl(initialTradeDraft.realizedPnl || '');
+      setPnlCurrency(initialTradeDraft.pnlCurrency || '');
+      setRulesFollowed(initialTradeDraft.rulesFollowed !== undefined ? initialTradeDraft.rulesFollowed : true);
+      setNotes(initialTradeDraft.notes || '');
+      setTradeDate(initialTradeDraft.tradeDate || report.date || new Date().toISOString().slice(0, 10));
+      setTradeTime(initialTradeDraft.tradeTime || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }));
+      setClosedDate(initialTradeDraft.closedDate || '');
+      setClosedTime(initialTradeDraft.closedTime || '');
+      setStrategy(initialTradeDraft.strategy || '');
+      setStrategyId(initialTradeDraft.strategyId);
+      setStrategySnapshot(
+        initialTradeDraft.strategySnapshot ? deepClone(initialTradeDraft.strategySnapshot) : undefined
+      );
+      setImages([]);
     } else {
       // New trade mode without initial draft
       const defaultScnId = scenarios.length > 0 ? scenarios[0].id : 'manual';
@@ -296,6 +343,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
       setPlannedRRRatio('');
       setSetupValidity('Not reviewed');
       setOutcome('Open');
+      setRealizedPnl('');
+      setPnlCurrency('');
       setRulesFollowed(true);
       setNotes('');
       setImages([]);
@@ -306,7 +355,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
     }
     setError(null);
     setShowUnsavedWarning(false);
-  }, [isOpen, tradeToEdit, report]);
+    setShowMinimalDetails(false);
+  }, [isOpen, tradeToEdit, report, initialTradeDraft]);
 
   if (!isOpen) return null;
 
@@ -328,6 +378,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
         plannedRRRatio !== (tradeToEdit.plannedRRRatio || '') ||
         setupValidity !== (tradeToEdit.setupValidity || 'Not reviewed') ||
         outcome !== (tradeToEdit.outcome || 'Open') ||
+        realizedPnl !== (tradeToEdit.realizedPnl || '') ||
+        pnlCurrency !== (tradeToEdit.pnlCurrency || '') ||
         rulesFollowed !== (tradeToEdit.rulesFollowed !== false) ||
         notes !== (tradeToEdit.notes || '') ||
         tradeDate !== (tradeToEdit.date || '') ||
@@ -344,6 +396,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
         stopLoss ||
         takeProfit ||
         exitPrice ||
+        realizedPnl ||
+        pnlCurrency ||
         notes ||
         plannedRRChoice ||
         plannedRRRatio ||
@@ -486,6 +540,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
           plannedRRRatio: plannedRRChoice === 'Custom' ? plannedRRRatio.trim() || undefined : undefined,
           setupValidity,
           outcome,
+          realizedPnl: realizedPnl.trim() || undefined,
+          pnlCurrency: realizedPnl.trim() && pnlCurrency.trim() ? pnlCurrency.trim().toUpperCase() : pnlCurrency.trim() ? pnlCurrency.trim().toUpperCase() : undefined,
           rulesFollowed,
           notes: notes.trim(),
           images,
@@ -537,6 +593,8 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
           plannedRRRatio: plannedRRChoice === 'Custom' ? plannedRRRatio.trim() || undefined : undefined,
           setupValidity,
           outcome,
+          realizedPnl: realizedPnl.trim() || undefined,
+          pnlCurrency: pnlCurrency.trim() ? pnlCurrency.trim().toUpperCase() : undefined,
           rulesFollowed,
           notes: notes.trim(),
           images,
@@ -611,13 +669,23 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
       onClick={handleAttemptClose}
     >
       <div
-        className="w-full max-w-xl bg-app-main border border-app rounded-lg shadow-xl overflow-hidden max-h-[92vh] flex flex-col text-app-main"
+        className={`w-full max-w-xl bg-app-main rounded-lg shadow-xl overflow-hidden max-h-[92vh] flex flex-col text-app-main ${
+          isDeskView
+            ? `border-2 ${direction === 'Buy' ? 'border-emerald-600/70' : 'border-rose-600/70'}`
+            : 'border border-app'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-4 sm:px-6 py-3 border-b border-app bg-app-secondary shrink-0">
+        <div
+          className={`flex items-center justify-between px-4 sm:px-6 py-3 border-b shrink-0 ${
+            isDeskView
+              ? 'bg-slate-950 text-white border-slate-800'
+              : 'border-app bg-app-secondary'
+          }`}
+        >
           <div>
-            <div className="text-sm font-bold text-app-main flex items-center gap-2">
+            <div className={`text-sm font-bold flex items-center gap-2 flex-wrap ${isDeskView ? 'tracking-wide uppercase' : 'text-app-main'}`}>
               {isEditing ? (
                 <>
                   <Edit3 className="w-4 h-4 text-emerald-theme" />
@@ -632,8 +700,13 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
               <span className="text-xs font-mono font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded border border-emerald-200 dark:border-emerald-800">
                 {report.pair}
               </span>
+              {isDeskView && (
+                <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-slate-800 text-slate-200 border border-slate-700">
+                  Trading Desk
+                </span>
+              )}
             </div>
-            <p className="text-[11px] text-app-secondary mt-0.5">
+            <p className={`text-[11px] mt-0.5 ${isDeskView ? 'text-slate-300' : 'text-app-secondary'}`}>
               {isEditing
                 ? `Updating trade record (ID: ${tradeToEdit?.id}). Scenario snapshot remains linked.`
                 : 'Disciplined logging: link this execution to your pre-market planned scenario.'}
@@ -642,7 +715,7 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
           <button
             type="button"
             onClick={handleAttemptClose}
-            className="p-1.5 text-app-secondary hover:text-app-main hover:bg-app-field rounded transition-colors cursor-pointer"
+            className="p-2 min-w-[44px] min-h-[44px] flex items-center justify-center text-app-secondary hover:text-app-main hover:bg-app-field rounded transition-colors cursor-pointer"
             aria-label="Close dialog"
           >
             <X className="w-4 h-4" />
@@ -689,7 +762,7 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
           )}
 
           {/* Optional Collapsible Preparation & Mindset Section */}
-          {!isEditing && (
+          {!isEditing && !isMinimalView && (
             <div className="rounded border border-app bg-app-secondary/30 overflow-hidden">
               <button
                 type="button"
@@ -779,15 +852,26 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
 
           {/* Scenario Selection Section */}
           <div className="p-3.5 rounded border border-app bg-app-secondary/40 space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <label className="block text-xs font-bold text-app-main uppercase tracking-wider">
                 {isEditing ? 'Linked Planned Scenario (Read-Only)' : 'Which scenario was executed?'}
               </label>
-              {isEditing && (
-                <span className="text-[10px] text-app-secondary font-medium uppercase tracking-wider">
-                  Locked to captured snapshot
-                </span>
-              )}
+              <div className="flex items-center gap-2">
+                {isEditing && tradeToEdit?.scenarioId && onAddAnotherTradeForScenario && (
+                  <button
+                    type="button"
+                    onClick={() => onAddAnotherTradeForScenario(tradeToEdit.scenarioId!)}
+                    className="px-2.5 py-1 text-[11px] font-semibold text-emerald-theme bg-emerald-pale border border-emerald-500/30 rounded hover:opacity-90 cursor-pointer"
+                  >
+                    + Add another trade ({existingScenarioTradesCount > 0 ? existingScenarioTradesCount : 1} linked)
+                  </button>
+                )}
+                {isEditing && (
+                  <span className="text-[10px] text-app-secondary font-medium uppercase tracking-wider">
+                    Locked to captured snapshot
+                  </span>
+                )}
+              </div>
             </div>
 
             {isEditing ? (
@@ -1008,152 +1092,157 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
                 onChange={(e) => setTimeframeTaken(e.target.value as TimeframeId)}
                 className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
               >
-                <option value="1M">1M</option>
-                <option value="5M">5M</option>
-                <option value="15M">15M</option>
-                <option value="1H">1H</option>
-                <option value="4H">4H</option>
-                <option value="Daily">Daily</option>
+                {ALL_TIMEFRAME_ORDER.filter((tf) => {
+                  if ((TIMEFRAME_ORDER as TimeframeId[]).includes(tf)) return true;
+                  if (timeframeTaken === tf) return true;
+                  return Boolean(report.visibilityConfig?.timeframes?.[tf]);
+                }).map((tf) => (
+                  <option key={tf} value={tf}>
+                    {getTimeframeDisplayLabel(tf)}
+                  </option>
+                ))}
               </select>
             </div>
           </div>
 
           {/* Pricing Parameters & Planned R:R */}
-          <div className="space-y-3 p-3.5 rounded border border-app bg-app-secondary/20">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div>
-                <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                  Entry Price
-                </label>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={entryPrice}
-                  onChange={(e) => setEntryPrice(sanitizeDecimalInput(e.target.value))}
-                  placeholder="e.g. 2680.50"
-                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                  Stop Loss
-                </label>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={stopLoss}
-                  onChange={(e) => setStopLoss(sanitizeDecimalInput(e.target.value))}
-                  placeholder="e.g. 2676.00"
-                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-rose-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                  Take Profit
-                </label>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={takeProfit}
-                  onChange={(e) => setTakeProfit(sanitizeDecimalInput(e.target.value))}
-                  placeholder="e.g. 2694.00"
-                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                  Risk : Reward
-                </label>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={riskReward}
-                  onChange={(e) => setRiskReward(e.target.value)}
-                  placeholder={liveRR.formatted || 'e.g. 1:3.0'}
-                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
-                />
-              </div>
-            </div>
-
-            {/* Planned R:R Selector & Live Indicator */}
-            <div className="pt-2 border-t border-app/60 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-app-main">
-                  Planned R:R (Target only — separate from realized outcome)
-                </span>
-                {liveRR.formatted && (
-                  <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
-                    Price R:R: {liveRR.formatted}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {PLANNED_RR_PRESETS.map((choice) => (
-                  <button
-                    key={choice}
-                    type="button"
-                    onClick={() =>
-                      setPlannedRRChoice((prev) => (prev === choice ? '' : choice))
-                    }
-                    className={`px-2.5 py-1 min-h-[34px] text-[11px] font-mono font-semibold rounded border transition-colors cursor-pointer ${
-                      plannedRRChoice === choice
-                        ? 'bg-emerald-600 text-white border-emerald-600'
-                        : 'bg-app-field text-app-main border-app hover:bg-app-secondary'
-                    }`}
-                  >
-                    {choice}
-                  </button>
-                ))}
-
-                {plannedRRChoice === 'Custom' && (
+          {(!isMinimalView || showMinimalDetails) && (
+            <div className="space-y-3 p-3.5 rounded border border-app bg-app-secondary/20">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-app-secondary mb-1">
+                    Entry Price
+                  </label>
                   <input
                     type="text"
                     inputMode="decimal"
-                    value={plannedRRRatio}
-                    onChange={(e) => setPlannedRRRatio(e.target.value)}
-                    placeholder="e.g. 2.5 or 1:2.5"
-                    aria-label="Custom Planned R:R"
-                    className="w-28 px-2 py-1 text-xs font-mono bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+                    value={entryPrice}
+                    onChange={(e) => setEntryPrice(sanitizeDecimalInput(e.target.value))}
+                    placeholder="e.g. 2680.50"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
                   />
-                )}
+                </div>
 
-                {calculatedTP && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTakeProfit(calculatedTP);
-                      if (!riskReward.trim() && targetMultiplier !== null) {
-                        setRiskReward(`1:${targetMultiplier}`);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] text-[11px] font-semibold bg-app-main border border-emerald-500/40 text-emerald-theme hover:bg-emerald-pale rounded cursor-pointer transition-colors"
-                    title="Calculate and fill Take Profit using Entry, Stop Loss, and Planned R:R"
-                  >
-                    <Calculator className="w-3.5 h-3.5" />
-                    <span>Calculate TP ({calculatedTP})</span>
-                  </button>
-                )}
+                <div>
+                  <label className="block text-[11px] font-medium text-app-secondary mb-1">
+                    Stop Loss
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={stopLoss}
+                    onChange={(e) => setStopLoss(sanitizeDecimalInput(e.target.value))}
+                    placeholder="e.g. 2676.00"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-rose-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-app-secondary mb-1">
+                    Take Profit
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={takeProfit}
+                    onChange={(e) => setTakeProfit(sanitizeDecimalInput(e.target.value))}
+                    placeholder="e.g. 2694.00"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-app-secondary mb-1">
+                    Risk : Reward
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={riskReward}
+                    onChange={(e) => setRiskReward(e.target.value)}
+                    placeholder={liveRR.formatted || 'e.g. 1:3.0'}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+                  />
+                </div>
               </div>
 
-              {liveRR.invalidReason && (
-                <p className="text-[11px] text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                  <span>{liveRR.invalidReason}</span>
-                </p>
-              )}
+              {/* Planned R:R Selector & Live Indicator */}
+              <div className="pt-2 border-t border-app/60 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-app-main">
+                    Planned R:R (Target only — separate from realized outcome)
+                  </span>
+                  {liveRR.formatted && (
+                    <span className="text-[11px] font-mono tabular-nums font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                      Price R:R: {liveRR.formatted}
+                    </span>
+                  )}
+                </div>
 
-              {rrMismatch.hasMismatch && rrMismatch.message && (
-                <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded p-2 flex items-start gap-1.5">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                  <span>{rrMismatch.message}</span>
-                </p>
-              )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {PLANNED_RR_PRESETS.map((choice) => (
+                    <button
+                      key={choice}
+                      type="button"
+                      onClick={() =>
+                        setPlannedRRChoice((prev) => (prev === choice ? '' : choice))
+                      }
+                      className={`px-2.5 py-1 min-h-[34px] text-[11px] font-mono font-semibold rounded border transition-colors cursor-pointer ${
+                        plannedRRChoice === choice
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-app-field text-app-main border-app hover:bg-app-secondary'
+                      }`}
+                    >
+                      {choice}
+                    </button>
+                  ))}
+
+                  {plannedRRChoice === 'Custom' && (
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={plannedRRRatio}
+                      onChange={(e) => setPlannedRRRatio(e.target.value)}
+                      placeholder="e.g. 2.5 or 1:2.5"
+                      aria-label="Custom Planned R:R"
+                      className="w-28 px-2 py-1 text-xs font-mono bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+                    />
+                  )}
+
+                  {calculatedTP && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTakeProfit(calculatedTP);
+                        if (!riskReward.trim() && targetMultiplier !== null) {
+                          setRiskReward(`1:${targetMultiplier}`);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] text-[11px] font-semibold bg-app-main border border-emerald-500/40 text-emerald-theme hover:bg-emerald-pale rounded cursor-pointer transition-colors"
+                      title="Calculate and fill Take Profit using Entry, Stop Loss, and Planned R:R"
+                    >
+                      <Calculator className="w-3.5 h-3.5" />
+                      <span>Calculate TP ({calculatedTP})</span>
+                    </button>
+                  )}
+                </div>
+
+                {liveRR.invalidReason && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{liveRR.invalidReason}</span>
+                  </p>
+                )}
+
+                {rrMismatch.hasMismatch && rrMismatch.message && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded p-2 flex items-start gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{rrMismatch.message}</span>
+                  </p>
+                )}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Outcome & Exit price */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1193,10 +1282,51 @@ export const TakeTradeModal: React.FC<TakeTradeModalProps> = ({
                 value={exitPrice}
                 onChange={(e) => setExitPrice(sanitizeDecimalInput(e.target.value))}
                 placeholder="e.g. 2692.20"
-                className="w-full px-2.5 py-1.5 text-xs font-mono bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+                className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
               />
             </div>
           </div>
+
+          {/* Realized P&L & Currency (Explicit monetary recording — never inferred) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded border border-app bg-app-secondary/20">
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-medium text-app-secondary mb-1">
+                Realized P&amp;L (Optional — never inferred from Win/Loss)
+              </label>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={realizedPnl}
+                onChange={(e) => setRealizedPnl(sanitizeDecimalInput(e.target.value, { allowNegative: true }))}
+                placeholder="e.g. 450.00 or -120.50"
+                className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-app-secondary mb-1">
+                Currency (e.g. USD)
+              </label>
+              <input
+                type="text"
+                maxLength={8}
+                value={pnlCurrency}
+                onChange={(e) => setPnlCurrency(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+                placeholder="USD"
+                className="w-full px-2.5 py-1.5 text-xs font-mono uppercase bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+              />
+            </div>
+          </div>
+
+          {isMinimalView && (
+            <button
+              type="button"
+              onClick={() => setShowMinimalDetails((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-theme bg-emerald-pale/60 border border-emerald-500/30 rounded cursor-pointer"
+            >
+              {showMinimalDetails ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              <span>{showMinimalDetails ? 'Hide more details' : 'More details (Entry / SL / TP / Planned R:R)'}</span>
+            </button>
+          )}
 
           {/* Closed Date & Time when trade outcome is closed */}
           {outcome && outcome !== 'Open' && (

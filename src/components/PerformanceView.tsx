@@ -14,26 +14,62 @@ import {
   Compass,
   ChevronDown,
   ChevronUp,
+  ChevronRight,
+  Download,
+  ExternalLink,
   EyeOff,
+  FileText,
   Sliders,
 } from 'lucide-react';
 import {
+  createDefaultAppFeaturePreferences,
   DEFAULT_INSTRUMENTS_CONFIG,
   DEFAULT_PERFORMANCE_VISIBILITY_CONFIG,
+  FinalReviewSnapshot,
+  getResolvedDefaultTimezone,
   getEnabledInstrumentSymbols,
   InstrumentsConfig,
   JournalEntry,
   normalizeInstrumentSymbol,
+  normalizeScenarioMeta,
   PerformanceVisibilityConfig,
   RecordedTrade,
+  ReviewAmendment,
+  ReviewDraftRecord,
+  ReviewPeriodType,
   SavedReport,
+  ScenarioExecution,
+  ScenarioValidity,
   TimeframeId,
   TradingPair,
   TradingSession,
   TradingStrategy,
 } from '../types/journal';
-import { getAllJournalEntries, getAllStrategies, isJournalEntryOwnedByScope } from '../services/db';
+import { DailyDisciplineCard } from './DailyDisciplineCard';
+import {
+  getAllJournalEntries,
+  getAllReviewAmendments,
+  getAllReviewDrafts,
+  getAllStrategies,
+  getFinalReviews,
+  isJournalEntryOwnedByScope,
+} from '../services/db';
 import { extractDeduplicatedTrades } from '../services/periodExport';
+import { useOptionalMonitoring } from '../context/MonitoringContext';
+import { exportFinalReviewPdf, PdfExportStyle } from '../services/pdfExport';
+import {
+  computeMonthlySummaryMetrics,
+  computeSelectedDaySummary,
+  computeWeeklySummaryMetrics,
+  formatGrammarCount,
+  getIsoWeekKeyFromDate,
+  getMonthDates,
+  getMonthKeyFromDate,
+  getReportDateKeyInTimezone,
+  getWeekDatesFromKey,
+  getWeeksTouchingMonth,
+  isConflictCopyReport,
+} from '../utils/analysisUtils';
 
 export interface SetupBreakdownBucket {
   key: string;
@@ -87,30 +123,73 @@ export function resolveTradeSetupGroup(
   return { key: 'none', label: 'No strategy / Discretionary' };
 }
 
+type ScenarioDrilldownFilter =
+  | 'valid'
+  | 'invalid'
+  | 'not_reviewed'
+  | 'taken'
+  | 'missed'
+  | 'waiting';
+
 interface PerformanceViewProps {
   reportsList: SavedReport[];
   onOpenReport?: (reportId: string) => void;
+  onOpenReportAtScenario?: (reportId: string, scenarioId: string) => void;
+  onOpenReviewModal?: (
+    periodType: ReviewPeriodType,
+    periodKey: string,
+    periodLabel: string
+  ) => void;
   userId?: string | null;
   performanceVisibilityConfig?: PerformanceVisibilityConfig;
-  onOpenSettings?: (tab?: 'general' | 'journal_visibility' | 'performance_visibility' | 'admin' | 'instruments') => void;
+  onOpenSettings?: (
+    tab?:
+      | 'general'
+      | 'display_workflow'
+      | 'strategies'
+      | 'journal_visibility'
+      | 'performance_visibility'
+      | 'admin'
+      | 'instruments'
+  ) => void;
+  onNavigateToAnalysis?: () => void;
   instrumentsConfig?: InstrumentsConfig;
 }
 
 export const PerformanceView: React.FC<PerformanceViewProps> = ({
   reportsList,
   onOpenReport,
+  onOpenReportAtScenario,
+  onOpenReviewModal,
   userId,
   performanceVisibilityConfig = DEFAULT_PERFORMANCE_VISIBILITY_CONFIG,
   onOpenSettings,
+  onNavigateToAnalysis,
   instrumentsConfig = DEFAULT_INSTRUMENTS_CONFIG,
 }) => {
+  const monitoring = useOptionalMonitoring();
   const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([]);
   const [strategies, setStrategies] = useState<TradingStrategy[]>([]);
+  const [dbFinalReviews, setDbFinalReviews] = useState<FinalReviewSnapshot[]>([]);
+  const [dbReviewAmendments, setDbReviewAmendments] = useState<ReviewAmendment[]>([]);
+  const [dbReviewDrafts, setDbReviewDrafts] = useState<ReviewDraftRecord[]>([]);
   const [periodFilter, setPeriodFilter] = useState<'today' | 'week' | 'month' | 'all' | 'custom'>('all');
   const [customStartDate, setCustomStartDate] = useState('');
   const [customEndDate, setCustomEndDate] = useState('');
   const [showMetricDefinitions, setShowMetricDefinitions] = useState(false);
-  const [selectedDrilldown, setSelectedDrilldown] = useState<string | null>(null);
+  const [selectedDrilldown, setSelectedDrilldown] = useState<ScenarioDrilldownFilter | null>(null);
+  const [reviewPeriodTab, setReviewPeriodTab] = useState<ReviewPeriodType>('daily');
+  const [reviewStatusFilter, setReviewStatusFilter] = useState<'all' | 'Completed' | 'Draft' | 'Missing'>('all');
+  const [reviewSearchQuery, setReviewSearchQuery] = useState('');
+  const [reviewPdfTheme, setReviewPdfTheme] = useState<PdfExportStyle>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+      ? 'dark'
+      : 'emerald'
+  );
+  const [expandedReviewKeys, setExpandedReviewKeys] = useState<Record<string, boolean>>({});
+  const [exportingReviewKey, setExportingReviewKey] = useState<string | null>(null);
+  const [reviewDownloadError, setReviewDownloadError] = useState<string | null>(null);
+  const [missingSourceNotice, setMissingSourceNotice] = useState<string | null>(null);
 
   // Check if all performance sections are hidden
   const isAllHidden = useMemo(() => {
@@ -120,7 +199,10 @@ export const PerformanceView: React.FC<PerformanceViewProps> = ({
   useEffect(() => {
     getAllJournalEntries().then(setJournalEntries).catch(() => {});
     getAllStrategies().then(setStrategies).catch(() => {});
-  }, [userId]);
+    getFinalReviews(userId).then(setDbFinalReviews).catch(() => {});
+    getAllReviewAmendments(userId).then(setDbReviewAmendments).catch(() => {});
+    getAllReviewDrafts(userId).then(setDbReviewDrafts).catch(() => {});
+  }, [userId, monitoring?.finalReviews, monitoring?.reviewDrafts]);
 
   // Calculate Date Bounds
   const { startDate, endDate } = useMemo(() => {
@@ -385,6 +467,380 @@ export const PerformanceView: React.FC<PerformanceViewProps> = ({
     return { pairs, sessions, directions, sortedMistakes, sortedLessons, setupBreakdownList };
   }, [allTrades, filteredReports, strategies, scopedJournalEntries, startDate, endDate, instrumentsConfig]);
 
+  const activeFinalReviews = useMemo(
+    () => (monitoring?.finalReviews && monitoring.finalReviews.length > 0 ? monitoring.finalReviews : dbFinalReviews),
+    [monitoring?.finalReviews, dbFinalReviews]
+  );
+
+  const activeReviewDrafts = useMemo(
+    () => (monitoring?.reviewDrafts && monitoring.reviewDrafts.length > 0 ? monitoring.reviewDrafts : dbReviewDrafts),
+    [monitoring?.reviewDrafts, dbReviewDrafts]
+  );
+
+  const activeDayMetas = useMemo(
+    () => monitoring?.dailyMetas || [],
+    [monitoring?.dailyMetas]
+  );
+
+  const activeTimezone = monitoring?.featurePreferences.timezone;
+
+  // Deduplicated scenario execution & validity breakdown across non-conflict filteredReports
+  const scenarioBreakdown = useMemo(() => {
+    const seenScenarioIds = new Set<string>();
+    const linkedTradesByScenarioId = new Map<string, number>();
+    for (const tr of allTrades) {
+      if (tr.scenarioId) {
+        linkedTradesByScenarioId.set(tr.scenarioId, (linkedTradesByScenarioId.get(tr.scenarioId) || 0) + 1);
+      }
+    }
+
+    const items: Array<{
+      scenarioId: string;
+      reportId: string;
+      reportTitle: string;
+      pair: string;
+      date: string;
+      label: string;
+      grade: string;
+      validity: ScenarioValidity;
+      executionStatus: ScenarioExecution;
+      direction: string;
+      strategy: string;
+    }> = [];
+
+    for (const rep of filteredReports) {
+      if (!rep || !rep.id || isConflictCopyReport(rep)) continue;
+      for (const sc of rep.scenarios || []) {
+        if (!sc) continue;
+        if (sc.id && seenScenarioIds.has(sc.id)) continue;
+        if (sc.id) seenScenarioIds.add(sc.id);
+        const linkedCount = sc.id ? linkedTradesByScenarioId.get(sc.id) || 0 : 0;
+        const meta = normalizeScenarioMeta(sc, linkedCount);
+        items.push({
+          scenarioId: sc.id || `${rep.id}_${items.length}`,
+          reportId: rep.id,
+          reportTitle: rep.title?.trim() || `${rep.pair} Analysis`,
+          pair: rep.pair,
+          date: rep.date,
+          label: sc.label || 'Scenario',
+          grade: meta.grade,
+          validity: meta.validity,
+          executionStatus: meta.executionStatus,
+          direction: sc.direction || '',
+          strategy: sc.strategySnapshot?.name || sc.strategy || '',
+        });
+      }
+    }
+
+    const counts: Record<ScenarioDrilldownFilter, number> = {
+      valid: 0,
+      invalid: 0,
+      not_reviewed: 0,
+      taken: 0,
+      missed: 0,
+      waiting: 0,
+    };
+
+    for (const it of items) {
+      if (it.validity === 'Valid') counts.valid++;
+      else if (it.validity === 'Invalid') counts.invalid++;
+      else counts.not_reviewed++;
+
+      if (it.executionStatus === 'Taken') counts.taken++;
+      else if (it.executionStatus === 'Missed') counts.missed++;
+      else counts.waiting++;
+    }
+
+    const filteredItems = selectedDrilldown
+      ? items.filter((it) => {
+          if (selectedDrilldown === 'valid') return it.validity === 'Valid';
+          if (selectedDrilldown === 'invalid') return it.validity === 'Invalid';
+          if (selectedDrilldown === 'not_reviewed') return it.validity === 'Not reviewed';
+          if (selectedDrilldown === 'taken') return it.executionStatus === 'Taken';
+          if (selectedDrilldown === 'missed') return it.executionStatus === 'Missed';
+          if (selectedDrilldown === 'waiting') return it.executionStatus === 'Waiting';
+          return false;
+        })
+      : [];
+
+    return { total: items.length, counts, filteredItems };
+  }, [filteredReports, allTrades, selectedDrilldown]);
+
+  // Period review rows (Daily | Weekly | Monthly) for Performance Reviews Hub
+  const reviewPeriodRows = useMemo(() => {
+    const nonConflictAllReports = reportsList.filter(
+      (r) => r && r.id && r.id !== 'active_draft' && r.id !== 'draft' && !isConflictCopyReport(r)
+    );
+    const keySet = new Set<string>();
+
+    for (const r of filteredReports) {
+      if (!r || !r.id || isConflictCopyReport(r)) continue;
+      const dk = getReportDateKeyInTimezone(r, activeTimezone);
+      if (!dk) continue;
+      if (reviewPeriodTab === 'daily') keySet.add(dk);
+      else if (reviewPeriodTab === 'weekly') {
+        const wk = getIsoWeekKeyFromDate(dk);
+        if (wk) keySet.add(wk);
+      } else {
+        const mk = getMonthKeyFromDate(dk);
+        if (mk) keySet.add(mk);
+      }
+    }
+
+    for (const fr of activeFinalReviews) {
+      if (fr.periodType === reviewPeriodTab && fr.periodKey) {
+        keySet.add(fr.periodKey);
+      }
+    }
+    for (const rd of activeReviewDrafts) {
+      if (rd.periodType === reviewPeriodTab && rd.periodKey) {
+        keySet.add(rd.periodKey);
+      }
+    }
+
+    const keys = Array.from(keySet).sort((a, b) => b.localeCompare(a));
+    const q = reviewSearchQuery.trim().toLowerCase();
+
+    return keys
+      .map((key) => {
+        const finalReview = activeFinalReviews.find(
+          (fr) => fr.periodType === reviewPeriodTab && fr.periodKey === key
+        );
+        const draft = activeReviewDrafts.find(
+          (rd) => rd.periodType === reviewPeriodTab && rd.periodKey === key
+        );
+        const status: 'Completed' | 'Draft' | 'Missing' = finalReview
+          ? 'Completed'
+          : draft
+          ? 'Draft'
+          : 'Missing';
+
+        let label = key;
+        if (reviewPeriodTab === 'weekly') {
+          const { start, end } = getWeekDatesFromKey(key);
+          label = start && end ? `${key} (${start} to ${end})` : key;
+        } else if (reviewPeriodTab === 'monthly') {
+          label = getMonthDates(key).label || key;
+        }
+
+        const metrics = finalReview
+          ? finalReview.frozenMetrics
+          : reviewPeriodTab === 'daily'
+          ? computeSelectedDaySummary({
+              dateKey: key,
+              reports: nonConflictAllReports,
+              timezone: activeTimezone,
+              dayMeta: activeDayMetas.find((m) => m.date === key) || null,
+            })
+          : reviewPeriodTab === 'weekly'
+          ? computeWeeklySummaryMetrics({
+              weekKey: key,
+              reports: nonConflictAllReports,
+              timezone: activeTimezone,
+              dayMetas: activeDayMetas,
+            })
+          : computeMonthlySummaryMetrics({
+              monthKey: key,
+              reports: nonConflictAllReports,
+              timezone: activeTimezone,
+              dayMetas: activeDayMetas,
+            });
+
+        // Build hierarchical breakdown (deduping report IDs)
+        const daySummaries = (() => {
+          if (finalReview?.daySummaries && finalReview.daySummaries.length > 0) {
+            return finalReview.daySummaries;
+          }
+          if (reviewPeriodTab === 'daily') return [];
+          const candidateDates =
+            reviewPeriodTab === 'weekly'
+              ? getWeekDatesFromKey(key).dates
+              : getMonthDates(key).dates;
+          return candidateDates.map((dk) => {
+            const dayFinal = activeFinalReviews.find(
+              (fr) => fr.periodType === 'daily' && fr.periodKey === dk
+            );
+            const dayDraft = activeReviewDrafts.find(
+              (rd) => rd.periodType === 'daily' && rd.periodKey === dk
+            );
+            const daySummary = computeSelectedDaySummary({
+              dateKey: dk,
+              reports: nonConflictAllReports,
+              timezone: activeTimezone,
+              dayMeta: activeDayMetas.find((m) => m.date === dk) || null,
+            });
+            const dayStatus: 'Completed' | 'Draft' | 'Missing' = dayFinal
+              ? 'Completed'
+              : dayDraft
+              ? 'Draft'
+              : 'Missing';
+            return {
+              dateKey: dk,
+              status: dayStatus,
+              reportsCount: daySummary.analysisReportsCount,
+              tradesCount: daySummary.tradesTakenCount,
+              assessmentHeadline: dayFinal?.assessmentHeadline,
+            };
+          });
+        })();
+
+        const weekSummaries = (() => {
+          if (reviewPeriodTab !== 'monthly') return [];
+          if (finalReview?.weekSummaries && finalReview.weekSummaries.length > 0) {
+            return finalReview.weekSummaries;
+          }
+          return getWeeksTouchingMonth(key).map((wk) => {
+            const wkFinal = activeFinalReviews.find(
+              (fr) => fr.periodType === 'weekly' && fr.periodKey === wk
+            );
+            const wkDraft = activeReviewDrafts.find(
+              (rd) => rd.periodType === 'weekly' && rd.periodKey === wk
+            );
+            const { start, end, dates } = getWeekDatesFromKey(wk);
+            const wkSummary = computeWeeklySummaryMetrics({
+              weekKey: wk,
+              reports: nonConflictAllReports,
+              timezone: activeTimezone,
+              dayMetas: activeDayMetas,
+            });
+            const completedDailyCount = dates.filter((d) =>
+              activeFinalReviews.some((fr) => fr.periodType === 'daily' && fr.periodKey === d)
+            ).length;
+            return {
+              weekKey: wk,
+              startDate: start,
+              endDate: end,
+              status: (wkFinal ? 'Completed' : wkDraft ? 'Draft' : 'Missing') as
+                | 'Completed'
+                | 'Draft'
+                | 'Missing',
+              completedDailyCount,
+              totalDays: dates.length,
+              reportsCount: wkSummary.analysisReportsCount,
+              tradesCount: wkSummary.tradesTakenCount,
+            };
+          });
+        })();
+
+        const individualItems = (() => {
+          const seen = new Set<string>();
+          const result: Array<{
+            reportId: string;
+            title: string;
+            pair: string;
+            date: string;
+            processAssessment: string;
+            executionAssessment: string;
+          }> = [];
+          const sourceList = finalReview?.individualAssessments
+            ? finalReview.individualAssessments
+            : draft?.individualAssessments
+            ? Object.values(draft.individualAssessments)
+            : [];
+          for (const ia of sourceList) {
+            if (!ia?.reportId || seen.has(ia.reportId)) continue;
+            seen.add(ia.reportId);
+            result.push({
+              reportId: ia.reportId,
+              title: ia.reportTitle,
+              pair: ia.pair,
+              date: ia.date,
+              processAssessment: ia.processAssessment,
+              executionAssessment: ia.executionAssessment,
+            });
+          }
+          for (const rid of metrics.includedReportIds || []) {
+            if (!rid || seen.has(rid)) continue;
+            const rep = nonConflictAllReports.find((r) => r.id === rid);
+            if (!rep) continue;
+            seen.add(rid);
+            result.push({
+              reportId: rep.id,
+              title: rep.title?.trim() || `${rep.pair} Analysis`,
+              pair: rep.pair,
+              date: rep.date,
+              processAssessment: 'Not assessed',
+              executionAssessment: 'Not assessed',
+            });
+          }
+          return result;
+        })();
+
+        const amendmentsCount = finalReview
+          ? dbReviewAmendments.filter((a) => a.parentReviewId === finalReview.id).length
+          : 0;
+
+        return {
+          key,
+          label,
+          status,
+          finalReview,
+          draft,
+          metrics,
+          daySummaries,
+          weekSummaries,
+          individualItems,
+          amendmentsCount,
+        };
+      })
+      .filter((row) => {
+        if (reviewStatusFilter !== 'all' && row.status !== reviewStatusFilter) return false;
+        if (q) {
+          const hay = `${row.key} ${row.label} ${row.finalReview?.assessmentHeadline || ''} ${
+            row.finalReview?.lessons || ''
+          }`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+  }, [
+    reportsList,
+    filteredReports,
+    activeFinalReviews,
+    activeReviewDrafts,
+    dbReviewAmendments,
+    activeDayMetas,
+    activeTimezone,
+    reviewPeriodTab,
+    reviewStatusFilter,
+    reviewSearchQuery,
+  ]);
+
+  const handleOpenSourceReportSafely = (reportId: string, scenarioId?: string) => {
+    setMissingSourceNotice(null);
+    const exists = reportsList.some((r) => r.id === reportId);
+    if (!exists) {
+      setMissingSourceNotice(
+        'This source analysis report is no longer available or has been deleted.'
+      );
+      return;
+    }
+    if (scenarioId && onOpenReportAtScenario) {
+      onOpenReportAtScenario(reportId, scenarioId);
+      return;
+    }
+    onOpenReport?.(reportId);
+  };
+
+  const handleDownloadReviewPdf = async (
+    snapshot: FinalReviewSnapshot,
+    rowKey: string
+  ) => {
+    setExportingReviewKey(rowKey);
+    setReviewDownloadError(null);
+    try {
+      const ams = dbReviewAmendments.filter((a) => a.parentReviewId === snapshot.id);
+      const res = await exportFinalReviewPdf(snapshot, ams, { theme: reviewPdfTheme });
+      if (!res.success) {
+        setReviewDownloadError(res.error || 'Could not export Final Review PDF.');
+      }
+    } catch (err) {
+      setReviewDownloadError((err as Error)?.message || 'Failed to generate PDF.');
+    } finally {
+      setExportingReviewKey(null);
+    }
+  };
+
   if (isAllHidden) {
     return (
       <div className="w-full max-w-6xl mx-auto px-3 sm:px-6 py-12">
@@ -483,6 +939,23 @@ export const PerformanceView: React.FC<PerformanceViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Daily Discipline Section */}
+      {performanceVisibilityConfig.dailyDiscipline !== false && (
+        <DailyDisciplineCard
+          reports={reportsList}
+          finalReviews={activeFinalReviews}
+          featurePreferences={
+            monitoring?.featurePreferences || createDefaultAppFeaturePreferences()
+          }
+          timezone={activeTimezone || getResolvedDefaultTimezone()}
+          onNavigateToCreateAnalysis={() => onNavigateToAnalysis?.()}
+          onOpenEligibleReview={(dateKey) =>
+            onOpenReviewModal?.('daily', dateKey, `Daily Review (${dateKey})`)
+          }
+          onOpenSettings={() => onOpenSettings?.('performance_visibility')}
+        />
+      )}
 
       {/* Top Metric Cards */}
       {performanceVisibilityConfig.totalsSummary !== false && (
@@ -768,6 +1241,504 @@ export const PerformanceView: React.FC<PerformanceViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Interactive Scenario Execution & Validity Drilldown */}
+      {performanceVisibilityConfig.disciplineCompliance !== false && (
+        <div
+          data-testid="performance-scenario-breakdown"
+          className="p-4 sm:p-5 rounded-xl border border-app bg-app-main shadow-2xs space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-bold text-sm text-app-main">
+                Scenario Breakdown &amp; Drilldown
+              </div>
+              <p className="text-[11px] text-app-secondary">
+                Select any scenario validity or execution bucket to inspect individual planned setups and open their source report.
+              </p>
+            </div>
+            <span className="text-xs font-semibold text-app-secondary tabular-nums">
+              {formatGrammarCount(scenarioBreakdown.total, 'scenario', 'scenarios')} total
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+            {(
+              [
+                {
+                  key: 'valid' as ScenarioDrilldownFilter,
+                  label: 'Valid',
+                  count: scenarioBreakdown.counts.valid,
+                  accent: 'border-emerald-500/40 text-emerald-700 dark:text-emerald-300',
+                },
+                {
+                  key: 'invalid' as ScenarioDrilldownFilter,
+                  label: 'Invalid',
+                  count: scenarioBreakdown.counts.invalid,
+                  accent: 'border-rose-500/40 text-rose-700 dark:text-rose-300',
+                },
+                {
+                  key: 'not_reviewed' as ScenarioDrilldownFilter,
+                  label: 'Not reviewed',
+                  count: scenarioBreakdown.counts.not_reviewed,
+                  accent: 'border-app text-app-secondary',
+                },
+                {
+                  key: 'taken' as ScenarioDrilldownFilter,
+                  label: 'Taken',
+                  count: scenarioBreakdown.counts.taken,
+                  accent: 'border-emerald-500/40 text-emerald-theme',
+                },
+                {
+                  key: 'missed' as ScenarioDrilldownFilter,
+                  label: 'Missed',
+                  count: scenarioBreakdown.counts.missed,
+                  accent: 'border-amber-500/40 text-amber-700 dark:text-amber-300',
+                },
+                {
+                  key: 'waiting' as ScenarioDrilldownFilter,
+                  label: 'Waiting',
+                  count: scenarioBreakdown.counts.waiting,
+                  accent: 'border-sky-500/40 text-sky-700 dark:text-sky-300',
+                },
+              ]
+            ).map((bucket) => {
+              const isActive = selectedDrilldown === bucket.key;
+              return (
+                <button
+                  key={bucket.key}
+                  type="button"
+                  data-testid={`scenario-filter-${bucket.key}`}
+                  aria-pressed={isActive}
+                  onClick={() =>
+                    setSelectedDrilldown((prev) => (prev === bucket.key ? null : bucket.key))
+                  }
+                  className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer min-h-[44px] ${
+                    isActive
+                      ? 'bg-emerald-pale border-emerald-500 ring-1 ring-emerald-500/50'
+                      : `bg-app-field/60 hover:bg-app-field ${bucket.accent}`
+                  }`}
+                >
+                  <div className="text-[11px] font-semibold text-app-secondary">
+                    {bucket.label}
+                  </div>
+                  <div className="text-lg font-extrabold text-app-main tabular-nums">
+                    {bucket.count}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {selectedDrilldown && (
+            <div
+              data-testid="scenario-drilldown-list"
+              className="pt-2 border-t border-app space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-app-main">
+                  Filtered scenarios:{' '}
+                  <span className="capitalize text-emerald-theme">
+                    {selectedDrilldown.replace('_', ' ')}
+                  </span>{' '}
+                  ({scenarioBreakdown.filteredItems.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedDrilldown(null)}
+                  className="text-[11px] text-app-secondary hover:text-app-main underline cursor-pointer"
+                >
+                  Clear filter
+                </button>
+              </div>
+
+              {scenarioBreakdown.filteredItems.length === 0 ? (
+                <div className="p-4 text-center text-xs text-app-secondary rounded-lg border border-dashed border-app">
+                  No scenarios match this status in the selected period.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                  {scenarioBreakdown.filteredItems.map((item) => (
+                    <div
+                      key={`${item.reportId}_${item.scenarioId}`}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-lg border border-app bg-app-field/40 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold font-mono text-app-main">{item.pair}</span>
+                          <span className="font-semibold text-app-main">{item.label}</span>
+                          {item.grade && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-pale text-emerald-theme text-[10px] font-bold">
+                              Grade {item.grade}
+                            </span>
+                          )}
+                          <span className="text-[11px] text-app-secondary">
+                            {item.validity} · {item.executionStatus}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-app-secondary truncate">
+                          {item.date} · {item.reportTitle}
+                          {item.strategy ? ` · Strategy: ${item.strategy}` : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`open-scenario-report-${item.scenarioId}`}
+                        onClick={() =>
+                          handleOpenSourceReportSafely(item.reportId, item.scenarioId)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-app bg-app-main hover:bg-app-field text-xs font-semibold text-emerald-theme shrink-0 cursor-pointer min-h-[36px]"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open in Source Report</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Accessible Reviews Hub: Daily, Weekly & Monthly */}
+      <div
+        data-testid="performance-reviews-section"
+        className="p-4 sm:p-5 rounded-xl border border-app bg-app-main shadow-2xs space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-app pb-3">
+          <div>
+            <h2 className="font-bold text-sm sm:text-base text-app-main flex items-center gap-2">
+              <FileText className="w-4 h-4 text-emerald-theme" />
+              <span>Saved Reviews &amp; PDF Exports</span>
+            </h2>
+            <p className="text-[11px] text-app-secondary mt-0.5">
+              Inspect Daily, Weekly, and Monthly review snapshots, hierarchy summaries, and download multi-page PDFs.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {/* Granularity Tabs */}
+            <div className="inline-flex p-0.5 rounded-lg bg-app-field border border-app">
+              {(['daily', 'weekly', 'monthly'] as ReviewPeriodType[]).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  data-testid={`reviews-tab-${tab}`}
+                  onClick={() => setReviewPeriodTab(tab)}
+                  className={`px-3 py-1.5 rounded-md font-semibold capitalize transition-colors cursor-pointer min-h-[34px] ${
+                    reviewPeriodTab === tab
+                      ? 'bg-emerald-theme text-white shadow-2xs'
+                      : 'text-app-secondary hover:text-app-main'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+
+            {/* PDF Theme Selector */}
+            <select
+              aria-label="Review PDF Export Theme"
+              value={reviewPdfTheme}
+              onChange={(e) => setReviewPdfTheme(e.target.value as PdfExportStyle)}
+              className="px-2.5 py-1.5 rounded-md border border-app bg-app-field text-xs font-semibold text-app-main cursor-pointer min-h-[36px]"
+            >
+              <option value="minimal">PDF: Minimal</option>
+              <option value="emerald">PDF: Emerald</option>
+              <option value="dark">PDF: Dark</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Filters */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['all', 'Completed', 'Draft', 'Missing'] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setReviewStatusFilter(st)}
+                className={`px-2.5 py-1 rounded border text-[11px] font-semibold cursor-pointer ${
+                  reviewStatusFilter === st
+                    ? 'bg-emerald-pale border-emerald-500 text-emerald-theme'
+                    : 'bg-app-field border-app text-app-secondary hover:text-app-main'
+                }`}
+              >
+                {st === 'all' ? 'All Statuses' : st === 'Completed' ? 'Finalized' : st}
+              </button>
+            ))}
+          </div>
+
+          <input
+            type="search"
+            value={reviewSearchQuery}
+            onChange={(e) => setReviewSearchQuery(e.target.value)}
+            placeholder="Filter by date, week, month, or note..."
+            aria-label="Filter saved reviews"
+            className="w-full sm:w-64 px-2.5 py-1.5 rounded-md border border-app bg-app-field text-xs text-app-main"
+          />
+        </div>
+
+        {missingSourceNotice && (
+          <div
+            role="status"
+            data-testid="missing-source-report-notice"
+            className="p-2.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2"
+          >
+            <span>{missingSourceNotice}</span>
+            <button
+              type="button"
+              onClick={() => setMissingSourceNotice(null)}
+              className="text-xs font-semibold underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {reviewDownloadError && (
+          <div className="p-2.5 rounded-md bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+            {reviewDownloadError}
+          </div>
+        )}
+
+        {reviewPeriodRows.length === 0 ? (
+          <div className="p-6 text-center rounded-lg border border-dashed border-app text-xs text-app-secondary">
+            No {reviewPeriodTab} review periods match the active filters.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {reviewPeriodRows.map((row) => {
+              const rowKey = `${reviewPeriodTab}:${row.key}`;
+              const isExpanded = Boolean(expandedReviewKeys[rowKey]);
+              const pnlSummaries = Object.values(row.metrics.realizedPnlByCurrency || {});
+
+              return (
+                <div
+                  key={rowKey}
+                  data-testid={`performance-review-item-${row.key}`}
+                  className="rounded-lg border border-app bg-app-field/40 overflow-hidden"
+                >
+                  <div className="p-3 sm:p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm text-app-main">{row.label}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                            row.status === 'Completed'
+                              ? 'bg-emerald-pale text-emerald-theme border border-emerald-500/30'
+                              : row.status === 'Draft'
+                              ? 'bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border border-amber-400/40'
+                              : 'bg-app-main text-app-secondary border border-app'
+                          }`}
+                        >
+                          {row.status === 'Completed' ? 'Finalized' : row.status}
+                        </span>
+                        {row.amendmentsCount > 0 && (
+                          <span className="text-[11px] font-medium text-app-secondary">
+                            · {formatGrammarCount(row.amendmentsCount, 'amendment', 'amendments')}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="text-[11px] text-app-secondary flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums">
+                        <span>{formatGrammarCount(row.metrics.analysisReportsCount, 'analysis', 'analyses')}</span>
+                        <span>· {formatGrammarCount(row.metrics.tradesTakenCount, 'trade', 'trades')}</span>
+                        <span>
+                          · {row.metrics.outcomes.win}W / {row.metrics.outcomes.loss}L
+                        </span>
+                        {pnlSummaries.map((cur) => (
+                          <span key={cur.currency} className="font-mono font-semibold text-app-main">
+                            · {cur.currency}: {cur.total > 0 ? '+' : ''}
+                            {cur.total.toFixed(2)}
+                          </span>
+                        ))}
+                      </div>
+
+                      {row.finalReview?.assessmentHeadline && (
+                        <div className="text-xs font-medium text-app-main pt-0.5">
+                          {row.finalReview.assessmentHeadline}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {row.finalReview && (
+                        <button
+                          type="button"
+                          data-testid={`download-review-pdf-${row.key}`}
+                          disabled={exportingReviewKey === rowKey}
+                          onClick={() => handleDownloadReviewPdf(row.finalReview!, rowKey)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-theme hover:bg-emerald-theme-hover text-white text-xs font-semibold cursor-pointer min-h-[36px] disabled:opacity-60"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>
+                            {exportingReviewKey === rowKey ? 'Exporting...' : 'Download PDF'}
+                          </span>
+                        </button>
+                      )}
+
+                      {onOpenReviewModal && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenReviewModal(reviewPeriodTab, row.key, row.label)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-app bg-app-main hover:bg-app-field text-xs font-semibold text-app-main cursor-pointer min-h-[36px]"
+                        >
+                          <span>
+                            {row.status === 'Completed'
+                              ? 'View / Amend'
+                              : row.status === 'Draft'
+                              ? 'Resume Draft'
+                              : 'Start Review'}
+                          </span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        data-testid={`expand-review-${row.key}`}
+                        onClick={() =>
+                          setExpandedReviewKeys((prev) => ({
+                            ...prev,
+                            [rowKey]: !prev[rowKey],
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-app bg-app-main hover:bg-app-field text-xs font-medium text-app-secondary hover:text-app-main cursor-pointer min-h-[36px]"
+                      >
+                        {isExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isExpanded ? 'Hide Details' : 'Details'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="px-3.5 pb-3.5 pt-2.5 border-t border-app bg-app-main/70 space-y-3 text-xs">
+                      {/* Weekly Hierarchy inside Monthly */}
+                      {row.weekSummaries.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-app-secondary">
+                            Weekly Summaries
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {row.weekSummaries.map((wk) => (
+                              <div
+                                key={wk.weekKey}
+                                className="p-2 rounded border border-app bg-app-field/50 flex items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-app-main">
+                                    {wk.weekKey} ({wk.startDate} – {wk.endDate})
+                                  </div>
+                                  <div className="text-[11px] text-app-secondary">
+                                    {wk.reportsCount} analyses · {wk.tradesCount} trades · Daily{' '}
+                                    {wk.completedDailyCount}/{wk.totalDays}
+                                  </div>
+                                </div>
+                                <span
+                                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                    wk.status === 'Completed'
+                                      ? 'bg-emerald-pale text-emerald-theme'
+                                      : wk.status === 'Draft'
+                                      ? 'bg-amber-100 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                                      : 'bg-app-main text-app-secondary border border-app'
+                                  }`}
+                                >
+                                  {wk.status}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Daily Hierarchy inside Weekly / Monthly */}
+                      {row.daySummaries.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-bold uppercase tracking-wider text-app-secondary">
+                            Daily Summaries
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                            {row.daySummaries.map((day) => (
+                              <div
+                                key={day.dateKey}
+                                className="p-2 rounded border border-app bg-app-field/50 flex items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-mono font-semibold text-app-main">
+                                    {day.dateKey}
+                                  </div>
+                                  <div className="text-[11px] text-app-secondary">
+                                    {day.reportsCount} analyses · {day.tradesCount} trades
+                                  </div>
+                                </div>
+                                <span
+                                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                    day.status === 'Completed'
+                                      ? 'bg-emerald-pale text-emerald-theme'
+                                      : day.status === 'Draft'
+                                      ? 'bg-amber-100 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                                      : 'bg-app-main text-app-secondary border border-app'
+                                  }`}
+                                >
+                                  {day.status}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Individual Report Assessments */}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-app-secondary">
+                          Individual Report Assessments ({row.individualItems.length})
+                        </div>
+                        {row.individualItems.length === 0 ? (
+                          <div className="text-[11px] text-app-secondary italic">
+                            No saved analysis reports fell within this period.
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {row.individualItems.map((ia) => (
+                              <div
+                                key={ia.reportId}
+                                className="p-2.5 rounded border border-app bg-app-field/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="font-semibold text-app-main truncate">
+                                    <span className="font-mono mr-1.5">{ia.pair}</span>· {ia.title} ({ia.date})
+                                  </div>
+                                  <div className="text-[11px] text-app-secondary">
+                                    Process: {ia.processAssessment} · Execution: {ia.executionAssessment}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  data-testid={`open-review-report-${ia.reportId}`}
+                                  onClick={() => handleOpenSourceReportSafely(ia.reportId)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-app bg-app-main hover:bg-app-field text-[11px] font-semibold text-emerald-theme shrink-0 cursor-pointer"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>Open report</span>
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       {/* Secondary Distributions: Sessions, Pairs, Setup Breakdown, Mistakes */}
       {showDistributionsGrid && (

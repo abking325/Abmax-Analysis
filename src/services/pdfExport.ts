@@ -1,10 +1,16 @@
 import { jsPDF } from 'jspdf';
 import {
+  ALL_TIMEFRAME_ORDER,
+  EXTENDED_TIMEFRAME_ORDER,
+  FinalReviewSnapshot,
   ReportPresentationConfig,
+  ReviewAmendment,
   SavedReport,
   TIMEFRAME_ORDER,
   TimeframeId,
+  getAlignmentTimeframes,
   getPersonalBiasLabel,
+  getTimeframeDisplayLabel,
   isHigherPersonalBiasTimeframe,
   normalizeStructureDirectionAndConfirmation,
 } from '../types/journal';
@@ -13,6 +19,7 @@ import {
   findMatchingValues,
   formatSetupValidityBadge,
   isDeepAnalysisAligned,
+  isTimeframeDataPopulated,
 } from '../utils/analysisUtils';
 import { exportBlobOrDownload } from '../utils/nativeExport';
 import { getChartImageUrl } from './cloudSync';
@@ -92,14 +99,29 @@ export const PDF_THEMES: Record<PdfExportStyle, PdfThemePalette> = {
   },
 };
 
-const TIMEFRAME_DISPLAY_NAMES: Record<TimeframeId, string> = {
+const TIMEFRAME_DISPLAY_NAMES: Record<string, string> = {
+  '1Y': '1-YEAR',
+  '6MO': '6-MONTH',
+  '3MO': '3-MONTH',
   Monthly: 'MONTHLY',
+  '2W': '2-WEEK',
   Weekly: 'WEEKLY',
+  '3D': '3-DAY',
   Daily: 'DAILY',
+  '12H': '12-HOUR',
+  '8H': '8-HOUR',
+  '6H': '6-HOUR',
   '4H': '4-HOUR',
+  '3H': '3-HOUR',
+  '2H': '2-HOUR',
   '1H': '1-HOUR',
+  '45MIN': '45-MIN',
+  '30MIN': '30-MIN',
   '15M': '15-MINUTE',
+  '10MIN': '10-MIN',
   '5M': '5-MINUTE',
+  '3MIN': '3-MIN',
+  '2MIN': '2-MIN',
   '1M': '1-MINUTE',
 };
 
@@ -142,9 +164,12 @@ export async function resolveAllReportImages(
 ): Promise<Record<string, string>> {
   const resolved: Record<string, string> = { ...initialMap };
 
-  // 1. Timeframe charts
-  for (const tf of TIMEFRAME_ORDER) {
-    const tfData = report.timeframes[tf];
+  // 1. Timeframe charts (core + extended)
+  const tfKeys = Array.from(
+    new Set([...ALL_TIMEFRAME_ORDER, ...Object.keys(report.timeframes || {})])
+  );
+  for (const tf of tfKeys) {
+    const tfData = (report.timeframes as Record<string, { chartImageId?: string } | undefined>)?.[tf];
     if (tfData?.chartImageId) {
       const imgId = tfData.chartImageId;
       if (!resolved[imgId] && !resolved[tf]) {
@@ -165,6 +190,27 @@ export async function resolveAllReportImages(
         }
       } else if (resolved[tf] && !resolved[imgId]) {
         resolved[imgId] = resolved[tf];
+      }
+    }
+  }
+
+  // 1B. Retail Strategy charts
+  if (report.retailStrategies && report.retailStrategies.length > 0) {
+    for (const entry of report.retailStrategies) {
+      if (entry.chartImageId && !resolved[entry.chartImageId]) {
+        try {
+          const url = await getChartImageUrl(userId || null, entry.chartImageId);
+          if (url) {
+            resolved[entry.chartImageId] = url;
+          } else {
+            const local = await getImage(entry.chartImageId);
+            if (local) {
+              resolved[entry.chartImageId] = local;
+            }
+          }
+        } catch {
+          // Handled cleanly during render
+        }
       }
     }
   }
@@ -343,7 +389,10 @@ export async function generateReportPdfBlob({
   const usableWidth = pageWidth - marginX * 2; // 188 mm
   const usableBottom = pageHeight - marginY - 10; // Reserve room for page numbers
 
-  const alignment = calculateOverallAlignment(report.timeframes);
+  const alignment = calculateOverallAlignment(
+    report.timeframes,
+    getAlignmentTimeframes(report.visibilityConfig)
+  );
   const matchingValues = findMatchingValues(report.timeframes);
 
   // Helper to paint page background for dark theme
@@ -372,9 +421,9 @@ export async function generateReportPdfBlob({
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(15);
       doc.setTextColor(...theme.primaryText);
-      const titleLines = doc.splitTextToSize(report.title.trim(), usableWidth);
+      const titleLines = doc.splitTextToSize(report.title.trim(), usableWidth * 0.9);
       doc.text(titleLines, marginX, curY);
-      curY += titleLines.length * 4.8 + 1;
+      curY += titleLines.length * 5.2 + 1;
 
       doc.setFontSize(9.5);
       doc.setTextColor(...theme.headingText);
@@ -404,7 +453,7 @@ export async function generateReportPdfBlob({
       `Overall Alignment: ${alignment.label}`,
     ].filter(Boolean);
 
-    const metaLines = doc.splitTextToSize(metaParts.join('   •   '), usableWidth);
+    const metaLines = doc.splitTextToSize(metaParts.join('   •   '), usableWidth * 0.92);
     doc.text(metaLines, marginX, curY);
     curY += metaLines.length * 3.8 + 0.8;
 
@@ -433,13 +482,25 @@ export async function generateReportPdfBlob({
     curY += provLines.length * 3.4 + 0.8;
 
     // Compact Timeframe Alignment Boxes Matching Report Page View:
-    // Monthly, Weekly, Daily, 4H, 1H, 15M, 5M, 1M
     const boxGutter = 1.6;
-    const boxWidth = (usableWidth - (TIMEFRAME_ORDER.length - 1) * boxGutter) / TIMEFRAME_ORDER.length;
+    const alignScopeTfs = getAlignmentTimeframes(report.visibilityConfig);
+    const pdfVisibleTfs = ALL_TIMEFRAME_ORDER.filter((tf) => {
+      if (report.visibilityConfig?.timeframes && report.visibilityConfig.timeframes[tf] === false) {
+        return false;
+      }
+      if ((TIMEFRAME_ORDER as TimeframeId[]).includes(tf) || alignScopeTfs.includes(tf)) return true;
+      return isTimeframeDataPopulated(report.timeframes?.[tf]);
+    });
+    const perRow = Math.min(8, Math.max(1, pdfVisibleTfs.length));
+    const boxWidth = (usableWidth - (perRow - 1) * boxGutter) / perRow;
     const boxHeight = 11.2;
+    const rowGap = 1.8;
 
-    TIMEFRAME_ORDER.forEach((tf, idx) => {
-      const bx = marginX + idx * (boxWidth + boxGutter);
+    pdfVisibleTfs.forEach((tf, idx) => {
+      const row = Math.floor(idx / perRow);
+      const col = idx % perRow;
+      const bx = marginX + col * (boxWidth + boxGutter);
+      const by = curY + row * (boxHeight + rowGap);
       const tfData = report.timeframes[tf];
       const bias = tfData?.overallBias || '';
       const biasColor = getPdfStatusColor(bias, theme.isDark);
@@ -448,24 +509,24 @@ export async function generateReportPdfBlob({
       doc.setFillColor(...theme.sectionFill);
       doc.setDrawColor(...theme.cardBorder);
       doc.setLineWidth(0.25);
-      doc.roundedRect(bx, curY, boxWidth, boxHeight, 0.8, 0.8, 'FD');
+      doc.roundedRect(bx, by, boxWidth, boxHeight, 0.8, 0.8, 'FD');
 
       // Top bar in status color
       doc.setFillColor(...biasColor);
-      doc.rect(bx, curY, boxWidth, 0.8, 'F');
+      doc.rect(bx, by, boxWidth, 0.8, 'F');
 
       // Timeframe label
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(7);
       doc.setTextColor(...theme.headingText);
-      doc.text(tf, bx + 1.2, curY + 3.4);
+      doc.text(tf, bx + 1.2, by + 3.4);
 
       // Bias label with explicit text and status color
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(6.2);
       doc.setTextColor(...biasColor);
       const shortBias = bias ? (bias === 'Not sure' ? 'Unset' : bias) : '—';
-      doc.text(shortBias, bx + 1.2, curY + 6.8);
+      doc.text(shortBias, bx + 1.2, by + 6.8);
 
       // Deep structure indicator if available: S / I / F
       const sNorm = normalizeStructureDirectionAndConfirmation(
@@ -494,11 +555,12 @@ export async function generateReportPdfBlob({
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(5.2);
         doc.setTextColor(...theme.secondaryText);
-        doc.text(deepTags, bx + 1.2, curY + 9.8);
+        doc.text(deepTags, bx + 1.2, by + 9.8);
       }
     });
 
-    curY += boxHeight + 3.5;
+    const totalRows = Math.max(1, Math.ceil(pdfVisibleTfs.length / perRow));
+    curY += totalRows * boxHeight + (totalRows - 1) * rowGap + 3.5;
 
     // Separator rule
     doc.setDrawColor(...theme.headerRuleColor);
@@ -534,7 +596,13 @@ export async function generateReportPdfBlob({
     const hasInternal = Boolean(
       iNorm.direction || iNorm.confirmation || d.internal.high || d.internal.low || d.internal.ibosAt
     );
-    const hasFractal = Boolean(fNorm.direction || fNorm.confirmation || d.fractal.fractalBosAt);
+    const hasFractal = Boolean(
+      fNorm.direction ||
+      fNorm.confirmation ||
+      d.fractal.fractalBosAt ||
+      d.fractal.swingRelation ||
+      d.fractal.interpretation?.trim()
+    );
     const hasStructuredLevels = Boolean(
       (d.supplyLevels && d.supplyLevels.length > 0) ||
       (d.demandLevels && d.demandLevels.length > 0) ||
@@ -673,21 +741,37 @@ export async function generateReportPdfBlob({
       });
     }
 
-    // 5. Fractal
+    // 5. Fractal (CHoCH)
     const fractalNorm = normalizeStructureDirectionAndConfirmation(
       d.fractal?.direction,
       d.fractal?.confirmation
     );
     const fractalHasContent = Boolean(
-      fractalNorm.direction || fractalNorm.confirmation || d.fractal.fractalBosAt
+      fractalNorm.direction ||
+      fractalNorm.confirmation ||
+      d.fractal.fractalBosAt ||
+      d.fractal.swingRelation ||
+      d.fractal.interpretation?.trim()
     );
     if (fractalHasContent) {
       const fDir = `${fractalNorm.direction || '—'}${fractalNorm.confirmation ? ` (${fractalNorm.confirmation})` : ''}`;
       const fBos = d.fractal.fractalBosAt ? d.fractal.fractalBosAt : '—';
+      const relStr =
+        d.fractal.swingRelation === 'pullback'
+          ? ' | Role: Pullback vs Swing'
+          : d.fractal.swingRelation === 'main_trend'
+          ? ' | Role: Main Trend vs Swing'
+          : '';
       items.push({
         type: 'body',
-        text: `Fractal: ${fDir} | BOS ${fBos}`,
+        text: `Fractal (CHoCH): ${fDir} | BOS ${fBos}${relStr}`,
       });
+      if (d.fractal.interpretation?.trim()) {
+        items.push({
+          type: 'body',
+          text: `Fractal Note: ${d.fractal.interpretation.trim()}`,
+        });
+      }
     }
 
     // 6. Deep alignment (Waiting confirmation never treated as aligned)
@@ -788,18 +872,36 @@ export async function generateReportPdfBlob({
     col1Items.push({ type: 'rule', text: '' });
   }
 
+  const isCol1Ext = (tf: TimeframeId) => ['1Y', '6MO', '3MO', '2W', '3D'].includes(tf);
+  const isCol2Ext = (tf: TimeframeId) => ['12H', '8H', '6H', '3H', '2H'].includes(tf);
+  const isCol3Ext = (tf: TimeframeId) => ['45MIN', '30MIN', '10MIN', '3MIN', '2MIN'].includes(tf);
+
+  EXTENDED_TIMEFRAME_ORDER.forEach((tf) => {
+    if (!isTimeframeDataPopulated(report.timeframes?.[tf])) return;
+    if (isCol1Ext(tf)) col1Items.push(...getTimeframeLines(tf));
+  });
   col1Items.push(...getTimeframeLines('Monthly'));
   col1Items.push(...getTimeframeLines('Weekly'));
   col1Items.push(...getTimeframeLines('Daily'));
 
-  // Compile Column 2: 4-Hour, 1-Hour, 15-Minute
+  // Compile Column 2: Intraday Higher/Mid (12H..2H if populated, plus 4H, 1H, 15M)
   const col2Items: ColItem[] = [];
+  EXTENDED_TIMEFRAME_ORDER.forEach((tf) => {
+    if (isCol2Ext(tf) && isTimeframeDataPopulated(report.timeframes?.[tf])) {
+      col2Items.push(...getTimeframeLines(tf));
+    }
+  });
   col2Items.push(...getTimeframeLines('4H'));
   col2Items.push(...getTimeframeLines('1H'));
   col2Items.push(...getTimeframeLines('15M'));
 
-  // Compile Column 3: 5-Minute, 1-Minute, Opening Candle Levels, Overall Notes
+  // Compile Column 3: Sub-15M extended (if populated), 5M, 1M, Opening Candle Levels, Retail Strategy, Overall Notes
   const col3Items: ColItem[] = [];
+  EXTENDED_TIMEFRAME_ORDER.forEach((tf) => {
+    if (isCol3Ext(tf) && isTimeframeDataPopulated(report.timeframes?.[tf])) {
+      col3Items.push(...getTimeframeLines(tf));
+    }
+  });
   col3Items.push(...getTimeframeLines('5M'));
   col3Items.push(...getTimeframeLines('1M'));
 
@@ -809,6 +911,39 @@ export async function generateReportPdfBlob({
       .map((oc) => `${oc.session}: ${oc.level || '—'}`)
       .join('  |  ');
     col3Items.push({ type: 'body', text: ocSummary });
+    col3Items.push({ type: 'rule', text: '' });
+  }
+
+  if (
+    report.retailStrategies &&
+    report.retailStrategies.length > 0 &&
+    presentationConfig?.sectionVisibility?.notesAndLevels?.retailStrategy !== false
+  ) {
+    col3Items.push({ type: 'heading', text: `RETAIL STRATEGY (${report.retailStrategies.length})` });
+    for (const entry of report.retailStrategies) {
+      const head = `• [${entry.type === 'chart_pattern' ? 'Pattern' : 'Indicator'} | ${getTimeframeDisplayLabel(entry.timeframe)}] ${entry.title || 'Observation'}${entry.interpretation ? ` (${entry.interpretation})` : ''}`;
+      col3Items.push({ type: 'body', text: head });
+      const details: string[] = [];
+      if (entry.type === 'chart_pattern') {
+        if (entry.necklineOrTrigger) details.push(`Trigger: ${entry.necklineOrTrigger}`);
+        if (entry.keyZoneOrBoundary) details.push(`Zone: ${entry.keyZoneOrBoundary}`);
+        if (entry.breakoutStatus) details.push(`Status: ${entry.breakoutStatus}`);
+        if (entry.volumeOrConfirmation) details.push(`Confirmation: ${entry.volumeOrConfirmation}`);
+        if (entry.targetOrInvalidationNotes) details.push(`Target/Inv: ${entry.targetOrInvalidationNotes}`);
+      } else {
+        if (entry.configuration) details.push(`Config: ${entry.configuration}`);
+        if (entry.recordedValue) details.push(`Value: ${entry.recordedValue}`);
+        if (entry.signalOrCondition) details.push(`Signal: ${entry.signalOrCondition}`);
+        if (entry.observationTimestamp) details.push(`Observed: ${entry.observationTimestamp}`);
+      }
+      if (entry.strategySnapshot?.name) details.push(`Strategy: ${entry.strategySnapshot.name}`);
+      if (details.length > 0) {
+        col3Items.push({ type: 'body', text: details.join(' | ') });
+      }
+      if (entry.notes && entry.notes.trim()) {
+        col3Items.push({ type: 'body', text: `Notes: ${entry.notes.trim()}` });
+      }
+    }
     col3Items.push({ type: 'rule', text: '' });
   }
 
@@ -866,9 +1001,9 @@ export async function generateReportPdfBlob({
           const [labelPart, statusPart] = item.text.split(' | ');
           const statusColor = getPdfStatusColor(statusPart, theme.isDark);
           const prefix = `${labelPart} | `;
-          const labelWidth = doc.getTextWidth(prefix);
-          const statusWidth = doc.getTextWidth(statusPart);
-          if (labelWidth + statusWidth <= colWidth) {
+          const labelWidth = doc.getTextWidth(prefix) * 1.1 + 1.2;
+          const statusWidth = doc.getTextWidth(statusPart) * 1.1;
+          if (labelWidth + statusWidth <= colWidth - 6) {
             doc.setTextColor(...theme.headingText);
             doc.text(prefix, x, y);
             doc.setTextColor(...statusColor);
@@ -876,7 +1011,7 @@ export async function generateReportPdfBlob({
             y += 4.5;
           } else {
             doc.setTextColor(...theme.headingText);
-            const lLines = doc.splitTextToSize(labelPart, colWidth);
+            const lLines = doc.splitTextToSize(labelPart, colWidth - 7);
             doc.text(lLines, x, y);
             y += lLines.length * 3.6;
             doc.setTextColor(...statusColor);
@@ -885,7 +1020,7 @@ export async function generateReportPdfBlob({
           }
         } else {
           doc.setTextColor(...theme.headingText);
-          const lines = doc.splitTextToSize(item.text, colWidth);
+          const lines = doc.splitTextToSize(item.text, colWidth - 7);
           doc.text(lines, x, y);
           y += lines.length * 3.6 + 1.2;
         }
@@ -895,8 +1030,8 @@ export async function generateReportPdfBlob({
 
         if (item.text.startsWith('Bias:')) {
           const biasVal = item.text.replace('Bias:', '').trim();
-          const bLabelWidth = doc.getTextWidth('Bias: ');
-          const biasLines = doc.splitTextToSize(biasVal, Math.max(12, colWidth - bLabelWidth));
+          const bLabelWidth = doc.getTextWidth('Bias: ') * 1.15 + 1;
+          const biasLines = doc.splitTextToSize(biasVal, Math.max(12, colWidth - 7 - bLabelWidth));
           ensureColSpace(biasLines.length * 3.2 + 1);
           doc.setFont('helvetica', 'normal');
           doc.setTextColor(...theme.primaryText);
@@ -908,7 +1043,7 @@ export async function generateReportPdfBlob({
           y += biasLines.length * 3.2 + 0.8;
         } else {
           doc.setTextColor(...theme.primaryText);
-          const lines = doc.splitTextToSize(item.text, colWidth);
+          const lines = doc.splitTextToSize(item.text, colWidth - 7);
           for (const line of lines) {
             ensureColSpace(3.4);
             doc.setFont('helvetica', 'normal');
@@ -923,7 +1058,7 @@ export async function generateReportPdfBlob({
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(7.5);
         doc.setTextColor(...theme.headingText);
-        const labelLines = doc.splitTextToSize(`${item.label}:`, colWidth);
+        const labelLines = doc.splitTextToSize(`${item.label}:`, colWidth - 7);
         for (const lblLine of labelLines) {
           ensureColSpace(3.4);
           doc.setFont('helvetica', 'bold');
@@ -933,7 +1068,7 @@ export async function generateReportPdfBlob({
           y += 3.1;
         }
         doc.setTextColor(...theme.primaryText);
-        const bodyLines = doc.splitTextToSize(item.text, colWidth);
+        const bodyLines = doc.splitTextToSize(item.text, colWidth - 7);
         for (const bLine of bodyLines) {
           ensureColSpace(3.4);
           doc.setFont('helvetica', 'bold');
@@ -1061,23 +1196,26 @@ export async function generateReportPdfBlob({
       
       const drawInlineToken = (token: string, color: [number, number, number], curOffset: number): number => {
         doc.setTextColor(...color);
-        const w = doc.getTextWidth(token);
-        if (curOffset > marginX && curOffset + w > marginX + usableWidth) {
-          endingY += 3.6;
+        const w = doc.getTextWidth(token) * 1.18;
+        if (curOffset > marginX && curOffset + w > marginX + usableWidth - 8) {
+          endingY += 3.8;
           ensureSpace(6);
           curOffset = marginX;
         }
-        if (w > usableWidth) {
-          const wrapped = doc.splitTextToSize(token, usableWidth);
+        if (curOffset + w > marginX + usableWidth - 8) {
+          const wrapped = doc.splitTextToSize(token, Math.max(20, (marginX + usableWidth - curOffset) * 0.85));
           for (let wi = 0; wi < wrapped.length; wi++) {
             ensureSpace(4);
-            doc.text(wrapped[wi], marginX, endingY);
-            if (wi < wrapped.length - 1) endingY += 3.6;
+            doc.text(wrapped[wi], curOffset, endingY);
+            if (wi < wrapped.length - 1) {
+              endingY += 3.8;
+              curOffset = marginX + 2;
+            }
           }
-          return marginX + doc.getTextWidth(wrapped[wrapped.length - 1]) + 2;
+          return curOffset + doc.getTextWidth(wrapped[wrapped.length - 1]) * 1.18 + 3;
         }
         doc.text(token, curOffset, endingY);
-        return curOffset + w + 2;
+        return curOffset + w + 3;
       };
 
       let offset = marginX;
@@ -1170,27 +1308,27 @@ export async function generateReportPdfBlob({
 
       const drawTradeToken = (token: string, color: [number, number, number], curOffset: number): number => {
         doc.setTextColor(...color);
-        const w = doc.getTextWidth(token);
-        if (curOffset > marginX && curOffset + w > marginX + usableWidth) {
-          endingY += 3.6;
+        const w = doc.getTextWidth(token) * 1.18;
+        if (curOffset > marginX && curOffset + w > marginX + usableWidth - 8) {
+          endingY += 3.8;
           ensureSpace(6);
           curOffset = marginX + 2;
         }
-        if (curOffset + w > marginX + usableWidth) {
-          const availW = Math.max(20, marginX + usableWidth - curOffset);
+        if (curOffset + w > marginX + usableWidth - 8) {
+          const availW = Math.max(20, (marginX + usableWidth - curOffset) * 0.85);
           const wrapped = doc.splitTextToSize(token, availW);
           for (let wi = 0; wi < wrapped.length; wi++) {
             ensureSpace(4);
             doc.text(wrapped[wi], curOffset, endingY);
             if (wi < wrapped.length - 1) {
-              endingY += 3.6;
+              endingY += 3.8;
               curOffset = marginX + 2;
             }
           }
-          return curOffset + doc.getTextWidth(wrapped[wrapped.length - 1]) + 2;
+          return curOffset + doc.getTextWidth(wrapped[wrapped.length - 1]) * 1.18 + 3;
         }
         doc.text(token, curOffset, endingY);
-        return curOffset + w + 2;
+        return curOffset + w + 3;
       };
 
       let trdOffset = marginX;
@@ -1237,7 +1375,7 @@ export async function generateReportPdfBlob({
       }
 
       if (priceParts.length > 0) {
-        const priceLines = doc.splitTextToSize(priceParts.join('  •  '), usableWidth - 3);
+        const priceLines = doc.splitTextToSize(priceParts.join('  •  '), (usableWidth - 3) * 0.9);
         for (const pLine of priceLines) {
           ensureSpace(3.5);
           doc.text(pLine, marginX + 3, endingY);
@@ -1289,14 +1427,27 @@ export async function generateReportPdfBlob({
   const allAttachedCharts: AttachedChartItem[] = [];
 
   if (includeTfCharts) {
-    for (const tf of TIMEFRAME_ORDER) {
-      const imgId = report.timeframes[tf]?.chartImageId;
+    for (const tf of ALL_TIMEFRAME_ORDER) {
+      const imgId = report.timeframes?.[tf]?.chartImageId;
       if (imgId) {
         allAttachedCharts.push({
           id: imgId,
-          label: `${TIMEFRAME_DISPLAY_NAMES[tf]} TIMEFRAME`,
+          label: `${TIMEFRAME_DISPLAY_NAMES[tf] || getTimeframeDisplayLabel(tf)} TIMEFRAME`,
           sublabel: `Analysis Chart (${report.pair})`,
           imgUrl: allImages[imgId] || allImages[tf],
+        });
+      }
+    }
+  }
+
+  if (report.retailStrategies && report.retailStrategies.length > 0) {
+    for (const entry of report.retailStrategies) {
+      if (entry.chartImageId) {
+        allAttachedCharts.push({
+          id: entry.chartImageId,
+          label: `RETAIL STRATEGY: ${entry.title || (entry.type === 'chart_pattern' ? 'Chart Pattern' : 'Indicator')}`,
+          sublabel: `${getTimeframeDisplayLabel(entry.timeframe)} • ${entry.interpretation || 'Observation'}`,
+          imgUrl: allImages[entry.chartImageId],
         });
       }
     }
@@ -1415,12 +1566,12 @@ export async function generateReportPdfBlob({
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(7.5);
       doc.setTextColor(...theme.headingText);
-      doc.text(doc.splitTextToSize(item1.label, maxImgW - 2)[0] || item1.label, card1X + 3, card1Y + 4);
+      doc.text(doc.splitTextToSize(item1.label, maxImgW - 8)[0] || item1.label, card1X + 3, card1Y + 4);
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(6.5);
       doc.setTextColor(...theme.secondaryText);
-      doc.text(doc.splitTextToSize(item1.sublabel, maxImgW - 2)[0] || item1.sublabel, card1X + 3, card1Y + 7);
+      doc.text(doc.splitTextToSize(item1.sublabel, maxImgW - 8)[0] || item1.sublabel, card1X + 3, card1Y + 7);
 
       // Image or Honest Error Message
       if (item1.imgUrl && !dims1.error) {
@@ -1472,12 +1623,12 @@ export async function generateReportPdfBlob({
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(7.5);
         doc.setTextColor(...theme.headingText);
-        doc.text(doc.splitTextToSize(item2.label, maxImgW)[0] || item2.label, card2X + 3, card2Y + 4);
+        doc.text(doc.splitTextToSize(item2.label, maxImgW - 8)[0] || item2.label, card2X + 3, card2Y + 4);
 
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(6.5);
         doc.setTextColor(...theme.secondaryText);
-        doc.text(doc.splitTextToSize(item2.sublabel, maxImgW)[0] || item2.sublabel, card2X + 3, card2Y + 7);
+        doc.text(doc.splitTextToSize(item2.sublabel, maxImgW - 8)[0] || item2.sublabel, card2X + 3, card2Y + 7);
 
         if (item2.imgUrl && !dims2.error) {
           try {
@@ -1566,4 +1717,544 @@ export async function generateReportPdfBlob({
 export async function downloadReportPdf(options: ExportPdfOptions): Promise<void> {
   const { blob, filename } = await generateReportPdfBlob(options);
   await exportBlobOrDownload(blob, filename, 'application/pdf', 'ABMAX Analysis PDF');
+}
+
+/**
+ * Generates an A4 portrait PDF for a finalized Daily or Weekly Review Snapshot
+ * plus its append-only chronological amendments across all 3 ABMAX PDF themes.
+ */
+export async function generateFinalReviewPdfBlob(
+  snapshot: FinalReviewSnapshot,
+  amendments: ReviewAmendment[] = [],
+  style: PdfExportStyle = 'minimal'
+): Promise<{ blob: Blob; filename: string; style: PdfExportStyle }> {
+  const theme = PDF_THEMES[style] || PDF_THEMES.minimal;
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+  });
+
+  const pageWidth = 210;
+  const pageHeight = 297;
+  const marginX = 12;
+  const marginY = 12;
+  const usableWidth = pageWidth - marginX * 2;
+  const usableBottom = pageHeight - marginY - 14;
+
+  const applyPageBackground = () => {
+    if (theme.isDark) {
+      doc.setFillColor(...theme.pageBg);
+      doc.rect(0, 0, pageWidth, pageHeight, 'F');
+    }
+  };
+
+  applyPageBackground();
+  let curY = marginY + 4;
+
+  const ensureSpace = (neededMm: number) => {
+    if (curY + neededMm > usableBottom) {
+      doc.addPage();
+      applyPageBackground();
+      curY = marginY + 4;
+    }
+  };
+
+  const drawDivider = () => {
+    ensureSpace(5);
+    doc.setDrawColor(...theme.dividerColor);
+    doc.setLineWidth(0.3);
+    doc.line(marginX, curY, marginX + usableWidth, curY);
+    curY += 4.5;
+  };
+
+  const writeSectionHeading = (title: string) => {
+    ensureSpace(12);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(...theme.headingText);
+    doc.text(title.toUpperCase(), marginX, curY);
+    curY += 5;
+  };
+
+  const writeWrappedText = (
+    text: string,
+    x: number,
+    width: number,
+    options?: {
+      fontSize?: number;
+      fontStyle?: 'normal' | 'bold' | 'italic';
+      color?: [number, number, number];
+      lineHeight?: number;
+    }
+  ) => {
+    const clean = (text || '').trim();
+    if (!clean) return;
+    const fontSize = options?.fontSize ?? 8.2;
+    const lineHeight = options?.lineHeight ?? 3.8;
+    doc.setFont('helvetica', options?.fontStyle ?? 'normal');
+    doc.setFontSize(fontSize);
+    doc.setTextColor(...(options?.color ?? theme.primaryText));
+    const lines = doc.splitTextToSize(clean, Math.max(20, width * 0.9));
+    for (const line of lines) {
+      ensureSpace(lineHeight + 1);
+      doc.text(line, x, curY);
+      curY += lineHeight;
+    }
+  };
+
+  const writeLabeledBlock = (label: string, body?: string | null) => {
+    const clean = (body || '').trim();
+    if (!clean) return;
+    ensureSpace(11);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(...theme.secondaryText);
+    doc.text(label, marginX, curY);
+    curY += 3.8;
+
+    writeWrappedText(clean, marginX + 2, usableWidth - 2, {
+      fontSize: 8.5,
+      fontStyle: 'normal',
+      color: theme.primaryText,
+      lineHeight: 3.9,
+    });
+    curY += 2.2;
+  };
+
+  // Document Header
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13.5);
+  doc.setTextColor(...theme.headingText);
+  const headerTitle = `ABMAX FINAL ${snapshot.periodType.toUpperCase()} REVIEW  •  ${snapshot.periodKey}`;
+  const headerTitleLines = doc.splitTextToSize(headerTitle, usableWidth * 0.9);
+  for (const hLine of headerTitleLines) {
+    ensureSpace(6);
+    doc.text(hLine, marginX, curY);
+    curY += 5.2;
+  }
+
+  const periodRangePart =
+    snapshot.periodStartDate && snapshot.periodEndDate
+      ? ` (${snapshot.periodStartDate} to ${snapshot.periodEndDate})`
+      : '';
+  writeWrappedText(
+    `Period: ${snapshot.periodLabel}${periodRangePart}   •   Timezone: ${snapshot.timezone}   •   Finalized: ${new Date(
+      snapshot.finalizedAt
+    ).toLocaleString()}`,
+    marginX,
+    usableWidth,
+    { fontSize: 8.2, color: theme.primaryText, lineHeight: 3.8 }
+  );
+
+  writeWrappedText(
+    `Immutable Snapshot ID: ${snapshot.id}   •   Theme: ${theme.displayName}   •   Private Notes Included: ${
+      snapshot.includesPrivateNotes ? 'Yes' : 'No'
+    }`,
+    marginX,
+    usableWidth,
+    { fontSize: 7.4, color: theme.secondaryText, lineHeight: 3.5 }
+  );
+  curY += 1.5;
+
+  doc.setDrawColor(...theme.headerRuleColor);
+  doc.setLineWidth(0.5);
+  doc.line(marginX, curY, marginX + usableWidth, curY);
+  curY += 5.5;
+
+  // Assessment Headline Card
+  const headlineLines = doc.splitTextToSize(
+    snapshot.assessmentHeadline || snapshot.assessmentPreset,
+    usableWidth - 8
+  );
+  const headlineBoxH = 9 + headlineLines.length * 4.5;
+  ensureSpace(headlineBoxH + 4);
+  doc.setFillColor(...theme.sectionFill);
+  doc.setDrawColor(...theme.cardBorder);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(marginX, curY, usableWidth, headlineBoxH, 1.5, 1.5, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(...theme.secondaryText);
+  doc.text(`OVERALL ASSESSMENT (${snapshot.assessmentPreset.toUpperCase()})`, marginX + 4, curY + 4.8);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(...theme.accentText);
+  doc.text(headlineLines, marginX + 4, curY + 9.6);
+  curY += headlineBoxH + 5.5;
+
+  // Frozen Metrics Summary (exact pre-split height so lines never overflow card)
+  const m = snapshot.frozenMetrics;
+  writeSectionHeading('Frozen Performance & Execution Summary');
+
+  const pnlEntries = Object.values(m.realizedPnlByCurrency || {});
+  const pnlLines: string[] =
+    pnlEntries.length > 0
+      ? pnlEntries.map((entry) => {
+          const sign = entry.total > 0 ? '+' : '';
+          const note = entry.includesManualDaily ? ' (includes manual daily entry)' : '';
+          return `Realized ${entry.currency}: ${sign}${entry.total.toFixed(2)} across ${entry.tradeCount} trade(s)${note}`;
+        })
+      : ['Realized P&L: Not recorded'];
+
+  const rawMetricRows = [
+    `Analysis Reports: ${m.analysisReportsCount}   •   Scenarios Created: ${m.scenariosCreatedCount}   •   Executed Scenarios: ${m.executedScenariosCount}`,
+    `Trades Taken: ${m.tradesTakenCount}   •   Outcomes: ${m.outcomes.win} Win / ${m.outcomes.loss} Loss / ${m.outcomes.breakeven} Break-even / ${m.outcomes.open} Open`,
+    ...pnlLines,
+  ];
+  if (snapshot.daySummaries && snapshot.daySummaries.length > 0) {
+    const completedDays = snapshot.daySummaries.filter((d) => d.status === 'Completed').length;
+    const draftDays = snapshot.daySummaries.filter((d) => d.status === 'Draft').length;
+    const missingDays = snapshot.daySummaries.filter((d) => d.status === 'Missing').length;
+    rawMetricRows.push(
+      `Daily Review Coverage: ${completedDays} Completed / ${draftDays} Draft / ${missingDays} Missing (of ${snapshot.daySummaries.length} days)`
+    );
+  }
+  if (snapshot.unassessedReportIds && snapshot.unassessedReportIds.length > 0) {
+    rawMetricRows.push(
+      `Unassessed Analyses Acknowledged: ${snapshot.unassessedReportIds.length} report(s) left unassessed at finalization`
+    );
+  }
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  const splitMetricRows = rawMetricRows.map((row) =>
+    doc.splitTextToSize(row, usableWidth - 6) as string[]
+  );
+  const totalMetricLineCount = splitMetricRows.reduce((acc, lines) => acc + lines.length, 0);
+  const metricBoxH = 6 + totalMetricLineCount * 4.1 + (splitMetricRows.length - 1) * 0.8;
+  ensureSpace(metricBoxH + 4);
+  doc.setFillColor(...theme.sectionFill);
+  doc.setDrawColor(...theme.cardBorder);
+  doc.roundedRect(marginX, curY, usableWidth, metricBoxH, 1.5, 1.5, 'FD');
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(...theme.primaryText);
+  let metricY = curY + 4.8;
+  for (const lines of splitMetricRows) {
+    for (const line of lines) {
+      doc.text(line, marginX + 3, metricY);
+      metricY += 4.1;
+    }
+    metricY += 0.8;
+  }
+  curY += metricBoxH + 5.5;
+
+  // Qualitative Reflections
+  writeSectionHeading('Review Notes & Reflections');
+  writeLabeledBlock('Analysis Quality', snapshot.analysisQuality);
+  writeLabeledBlock('Execution Quality', snapshot.executionQuality);
+  writeLabeledBlock('Reason for No Trade', snapshot.reasonForNoTrade);
+  writeLabeledBlock('No-Trade Reflection', snapshot.noTradeReflection);
+  writeLabeledBlock('Key Lessons', snapshot.lessons);
+  writeLabeledBlock('What to Repeat', snapshot.whatToRepeat);
+  writeLabeledBlock('What to Change', snapshot.whatToChange);
+  writeLabeledBlock('Overall Note', snapshot.overallNote);
+
+  if (
+    !snapshot.analysisQuality?.trim() &&
+    !snapshot.executionQuality?.trim() &&
+    !snapshot.reasonForNoTrade?.trim() &&
+    !snapshot.noTradeReflection?.trim() &&
+    !snapshot.lessons?.trim() &&
+    !snapshot.whatToRepeat?.trim() &&
+    !snapshot.whatToChange?.trim() &&
+    !snapshot.overallNote?.trim()
+  ) {
+    ensureSpace(6);
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(8);
+    doc.setTextColor(...theme.secondaryText);
+    doc.text('No additional written reflection notes recorded.', marginX, curY);
+    curY += 5;
+  }
+
+  // Monthly -> Weekly Summaries Hierarchy
+  if (snapshot.periodType === 'monthly' && snapshot.weekSummaries && snapshot.weekSummaries.length > 0) {
+    drawDivider();
+    writeSectionHeading(`Weekly Summaries (${snapshot.weekSummaries.length})`);
+    for (const wk of snapshot.weekSummaries) {
+      ensureSpace(16);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.3);
+      doc.setTextColor(...theme.headingText);
+      doc.text(
+        `${wk.weekKey} (${wk.startDate} to ${wk.endDate})  •  Status: ${wk.status}`,
+        marginX + 1,
+        curY
+      );
+      curY += 3.9;
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.6);
+      doc.setTextColor(...theme.secondaryText);
+      doc.text(
+        `Reports: ${wk.reportsCount}  •  Trades: ${wk.tradesCount}  •  Daily Reviews Completed: ${wk.completedDailyCount}/${wk.totalDays}`,
+        marginX + 2,
+        curY
+      );
+      curY += 3.9;
+
+      if (wk.analysisQuality?.trim()) {
+        writeWrappedText(`Analysis: ${wk.analysisQuality.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.7,
+          color: theme.primaryText,
+          lineHeight: 3.6,
+        });
+      }
+      if (wk.executionQuality?.trim()) {
+        writeWrappedText(`Execution: ${wk.executionQuality.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.7,
+          color: theme.primaryText,
+          lineHeight: 3.6,
+        });
+      }
+      if (wk.lessons?.trim()) {
+        writeWrappedText(`Lessons: ${wk.lessons.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.7,
+          color: theme.primaryText,
+          lineHeight: 3.6,
+        });
+      }
+      if (wk.status === 'Missing' && !wk.analysisQuality?.trim() && !wk.lessons?.trim()) {
+        writeWrappedText('Status: Missing — no finalized weekly review recorded for this week.', marginX + 2, usableWidth - 4, {
+          fontSize: 7.5,
+          fontStyle: 'italic',
+          color: theme.secondaryText,
+          lineHeight: 3.5,
+        });
+      }
+      curY += 2;
+    }
+  }
+
+  // Weekly / Monthly -> Daily Summaries Breakdown
+  if (snapshot.daySummaries && snapshot.daySummaries.length > 0) {
+    drawDivider();
+    writeSectionHeading(`Daily Review Breakdown (${snapshot.daySummaries.length} Days)`);
+    for (const day of snapshot.daySummaries) {
+      ensureSpace(13);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.2);
+      doc.setTextColor(...theme.primaryText);
+      doc.text(
+        `${day.dateKey}  •  Review Status: ${day.status}  •  Reports: ${day.reportsCount}  •  Trades: ${day.tradesCount}`,
+        marginX + 1,
+        curY
+      );
+      curY += 3.8;
+
+      if (day.assessmentHeadline?.trim()) {
+        writeWrappedText(`Headline: ${day.assessmentHeadline.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.7,
+          color: theme.accentText,
+          lineHeight: 3.6,
+        });
+      }
+      if (day.analysisQuality?.trim()) {
+        writeWrappedText(`Analysis: ${day.analysisQuality.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.6,
+          color: theme.primaryText,
+          lineHeight: 3.5,
+        });
+      }
+      if (day.executionQuality?.trim()) {
+        writeWrappedText(`Execution: ${day.executionQuality.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.6,
+          color: theme.primaryText,
+          lineHeight: 3.5,
+        });
+      }
+      if (day.lessons?.trim()) {
+        writeWrappedText(`Lessons: ${day.lessons.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.6,
+          color: theme.primaryText,
+          lineHeight: 3.5,
+        });
+      }
+      if (day.overallNote?.trim()) {
+        writeWrappedText(`Note: ${day.overallNote.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.6,
+          color: theme.secondaryText,
+          lineHeight: 3.5,
+        });
+      }
+      if (day.status === 'Missing' && !day.assessmentHeadline?.trim() && !day.overallNote?.trim()) {
+        writeWrappedText('No completed or draft daily review recorded for this day.', marginX + 2, usableWidth - 4, {
+          fontSize: 7.4,
+          fontStyle: 'italic',
+          color: theme.secondaryText,
+          lineHeight: 3.4,
+        });
+      }
+      curY += 1.8;
+    }
+  }
+
+  // Individual Report Assessments (Stage A)
+  if (snapshot.individualAssessments && snapshot.individualAssessments.length > 0) {
+    drawDivider();
+    writeSectionHeading(
+      `Individual Report Assessments (${snapshot.individualAssessments.length})`
+    );
+    for (const ia of snapshot.individualAssessments) {
+      ensureSpace(16);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.2);
+      doc.setTextColor(...theme.headingText);
+      writeWrappedText(
+        `${ia.pair}  •  ${ia.reportTitle} (${ia.date})  •  Scenarios: ${ia.scenariosCount}  •  Trades: ${ia.tradesCount}`,
+        marginX + 1,
+        usableWidth - 2,
+        { fontSize: 8.2, fontStyle: 'bold', color: theme.headingText, lineHeight: 3.8 }
+      );
+
+      writeWrappedText(
+        `Process: ${ia.processAssessment}   |   Execution: ${ia.executionAssessment}`,
+        marginX + 2,
+        usableWidth - 4,
+        { fontSize: 7.7, fontStyle: 'bold', color: theme.accentText, lineHeight: 3.6 }
+      );
+      if (ia.whatDoneWell?.trim()) {
+        writeWrappedText(`Done Well: ${ia.whatDoneWell.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.7,
+          color: theme.primaryText,
+          lineHeight: 3.6,
+        });
+      }
+      if (ia.whatNeedsImprovement?.trim()) {
+        writeWrappedText(
+          `Needs Improvement: ${ia.whatNeedsImprovement.trim()}`,
+          marginX + 2,
+          usableWidth - 4,
+          { fontSize: 7.7, color: theme.primaryText, lineHeight: 3.6 }
+        );
+      }
+      if (ia.lessonOrNote?.trim()) {
+        writeWrappedText(`Lesson / Note: ${ia.lessonOrNote.trim()}`, marginX + 2, usableWidth - 4, {
+          fontSize: 7.7,
+          color: theme.secondaryText,
+          lineHeight: 3.6,
+        });
+      }
+      curY += 2.2;
+    }
+  }
+
+  // Reviewed Items Snapshot
+  drawDivider();
+  writeSectionHeading(
+    `Reviewed Analysis Reports (${snapshot.reviewedItemsSnapshot?.length || 0})`
+  );
+  if (!snapshot.reviewedItemsSnapshot || snapshot.reviewedItemsSnapshot.length === 0) {
+    ensureSpace(6);
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(8);
+    doc.setTextColor(...theme.secondaryText);
+    doc.text('No saved analysis reports fell within this period.', marginX, curY);
+    curY += 5;
+  } else {
+    for (const item of snapshot.reviewedItemsSnapshot) {
+      ensureSpace(10);
+      writeWrappedText(`${item.pair}  •  ${item.title}  (${item.date})`, marginX + 1, usableWidth - 2, {
+        fontSize: 8,
+        fontStyle: 'bold',
+        color: theme.primaryText,
+        lineHeight: 3.7,
+      });
+
+      writeWrappedText(
+        `Scenarios: ${item.scenariosCount} (${item.validCount} Valid / ${item.invalidCount} Invalid)   •   Trades Taken: ${item.tradesCount}`,
+        marginX + 2,
+        usableWidth - 4,
+        { fontSize: 7.5, color: theme.secondaryText, lineHeight: 3.6 }
+      );
+      curY += 1.5;
+    }
+  }
+
+  // Append-Only Amendments (Chronological)
+  const orderedAmendments = [...amendments].sort((a, b) => a.createdAt - b.createdAt);
+  if (orderedAmendments.length > 0) {
+    drawDivider();
+    writeSectionHeading(`Append-Only Review Amendments (${orderedAmendments.length})`);
+    for (let idx = 0; idx < orderedAmendments.length; idx++) {
+      const am = orderedAmendments[idx];
+      ensureSpace(14);
+      writeWrappedText(
+        `Amendment #${idx + 1}  •  ${new Date(am.createdAt).toLocaleString()}  •  Reason: ${am.reason}`,
+        marginX + 1,
+        usableWidth - 2,
+        { fontSize: 8, fontStyle: 'bold', color: theme.headingText, lineHeight: 3.8 }
+      );
+
+      if (am.correctedNotes?.trim()) {
+        writeWrappedText(am.correctedNotes.trim(), marginX + 2, usableWidth - 4, {
+          fontSize: 8,
+          color: theme.primaryText,
+          lineHeight: 3.7,
+        });
+      }
+      if (am.correctedQualityNotes?.trim()) {
+        writeWrappedText(
+          `Quality note: ${am.correctedQualityNotes.trim()}`,
+          marginX + 2,
+          usableWidth - 4,
+          { fontSize: 7.5, fontStyle: 'italic', color: theme.secondaryText, lineHeight: 3.6 }
+        );
+      }
+      curY += 2.5;
+    }
+  }
+
+  // Footers across all pages
+  const totalPages = doc.getNumberOfPages();
+  for (let i = 1; i <= totalPages; i++) {
+    doc.setPage(i);
+    const footerY = pageHeight - marginY + 2;
+    doc.setDrawColor(...theme.dividerColor);
+    doc.setLineWidth(0.2);
+    doc.line(marginX, footerY - 3, marginX + usableWidth, footerY - 3);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(...theme.secondaryText);
+    doc.text(
+      `ABMAX ANALYSIS  •  FINAL ${snapshot.periodType.toUpperCase()} REVIEW (${snapshot.periodKey})  •  ${theme.displayName}`,
+      marginX,
+      footerY
+    );
+    const pageStr = `Page ${i} of ${totalPages}`;
+    doc.text(pageStr, marginX + usableWidth - doc.getTextWidth(pageStr), footerY);
+  }
+
+  const safeKey = (snapshot.periodKey || 'review').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const styleSuffix = style !== 'minimal' ? `_${style}` : '';
+  const filename = `ABMAX_${snapshot.periodType.toUpperCase()}_REVIEW_${safeKey}${styleSuffix}.pdf`;
+  return { blob: doc.output('blob'), filename, style };
+}
+
+export async function exportFinalReviewPdf(
+  snapshot: FinalReviewSnapshot,
+  amendments: ReviewAmendment[] = [],
+  options: { theme?: PdfExportStyle } = {}
+): Promise<{ success: boolean; filename?: string; error?: string }> {
+  try {
+    const { blob, filename } = await generateFinalReviewPdfBlob(
+      snapshot,
+      amendments,
+      options.theme || 'minimal'
+    );
+    await exportBlobOrDownload(blob, filename, 'application/pdf', 'ABMAX Final Review PDF');
+    return { success: true, filename };
+  } catch (err) {
+    console.error('[exportFinalReviewPdf] Failed:', err);
+    return {
+      success: false,
+      error: (err as Error).message || 'Could not export Final Review PDF.',
+    };
+  }
 }

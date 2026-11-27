@@ -29,24 +29,28 @@ import {
   MajorLiquidityItem,
   OpeningCandleEntry,
   getPersonalBiasLabel,
+  getTimeframeDisplayLabel,
   isHigherPersonalBiasTimeframe,
   normalizeStructureDirectionAndConfirmation,
 } from '../types/journal';
 import {
   isDeepAnalysisAligned,
+  isSingleTimeframeConfirmedAligned,
   compressImageFile,
   deepClone,
+  deriveAutoOverallBiasFromStructure,
   getTimeframeStructureAlignment,
   getTimeframeOcLevel,
   getTimeframeLiquidityTaken,
   getTimeframePairAlignments,
 } from '../utils/analysisUtils';
 import { StructureTracker } from './StructureTracker';
+import { checkFractalSwingContradiction } from '../utils/structureFocus';
 
 interface TimeframeSectionProps {
   timeframe: TimeframeId;
   data: TimeframeData;
-  allTimeframes?: Record<TimeframeId, TimeframeData>;
+  allTimeframes?: Partial<Record<TimeframeId, TimeframeData>> & Record<string, TimeframeData>;
   isExpanded: boolean;
   onToggleExpand: () => void;
   onChangeOverallBias: (bias: OverallBias) => void;
@@ -78,6 +82,10 @@ interface TimeframeSectionProps {
   }) => void;
   openingCandles?: OpeningCandleEntry[];
   crossedLiquidity?: MajorLiquidityItem[];
+  showAutoManualBiasControls?: boolean;
+  isAnimationPaused?: boolean;
+  reportSessionKey?: string;
+  focusScrollRequest?: { timeframe: TimeframeId; field: 'swing' | 'internal' | 'fractal'; seq: number } | null;
 }
 
 export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
@@ -101,6 +109,10 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
   onLevelDraftChange,
   openingCandles,
   crossedLiquidity,
+  showAutoManualBiasControls = true,
+  isAnimationPaused = false,
+  reportSessionKey = 'default',
+  focusScrollRequest = null,
 }) => {
   const sectionRef = useRef<HTMLElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -122,6 +134,18 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
     }
     wasExpandedRef.current = isExpanded;
   }, [isExpanded, data]);
+
+  useEffect(() => {
+    if (!focusScrollRequest || focusScrollRequest.timeframe !== timeframe || !isExpanded) return;
+    const timer = setTimeout(() => {
+      const target = sectionRef.current?.querySelector(
+        `[data-testid="tf-deep-${timeframe}-${focusScrollRequest.field}"]`
+      ) as HTMLElement | null;
+      const el = target || sectionRef.current;
+      el?.scrollIntoView({ behavior: isAnimationPaused ? 'auto' : 'smooth', block: 'center' });
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [focusScrollRequest, timeframe, isExpanded, isAnimationPaused]);
 
   // Phase 2: Active inline adding key ('supplyLevels' | 'demandLevels' | 'supportLevels' | 'resistanceLevels' | 'liquidityLevels' | null)
   const [addingLevelKey, setAddingLevelKey] = useState<string | null>(initialLevelDraft?.addingLevelKey || null);
@@ -154,7 +178,60 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
   const [confirmDeleteLevelId, setConfirmDeleteLevelId] = useState<string | null>(null);
 
   const deepAligned = isDeepAnalysisAligned(data);
+  const singleConfirmed = isSingleTimeframeConfirmedAligned(data);
   const deepVis = visibilityConfig?.perTimeframeFields?.[timeframe] || visibilityConfig?.deepSections;
+  const effectiveBiasMode: 'auto' | 'manual' = data.biasMode === 'auto' ? 'auto' : 'manual';
+
+  // Track single-timeframe false -> true confirmed alignment transitions without firing on initial/template hydration
+  const [singleAlignedCue, setSingleAlignedCue] = useState<'Bullish' | 'Bearish' | null>(null);
+  const prevSingleSessionRef = useRef<string>(reportSessionKey);
+  const prevSingleAlignedRef = useRef<boolean>(singleConfirmed.aligned);
+
+  useEffect(() => {
+    if (prevSingleSessionRef.current !== reportSessionKey) {
+      prevSingleSessionRef.current = reportSessionKey;
+      prevSingleAlignedRef.current = singleConfirmed.aligned;
+      setSingleAlignedCue(null);
+      return;
+    }
+    const wasAligned = prevSingleAlignedRef.current;
+    const isNowAligned = singleConfirmed.aligned;
+    if (!wasAligned && isNowAligned && singleConfirmed.bias) {
+      setSingleAlignedCue(singleConfirmed.bias);
+    } else if (!isNowAligned && singleAlignedCue !== null) {
+      setSingleAlignedCue(null);
+    }
+    prevSingleAlignedRef.current = isNowAligned;
+  }, [reportSessionKey, singleConfirmed.aligned, singleConfirmed.bias, singleAlignedCue]);
+
+  const updateWithAutoBias = (updater: (prev: TimeframeData) => TimeframeData) => {
+    onUpdateField((prev) => {
+      const next = updater(prev);
+      if (next.biasMode === 'auto') {
+        return {
+          ...next,
+          overallBias: deriveAutoOverallBiasFromStructure(next),
+        };
+      }
+      return next;
+    });
+  };
+
+  const handleToggleBiasMode = (mode: 'auto' | 'manual') => {
+    onUpdateField((prev) => {
+      if (mode === 'auto') {
+        const next: TimeframeData = { ...prev, biasMode: 'auto' };
+        return {
+          ...next,
+          overallBias: deriveAutoOverallBiasFromStructure(next),
+        };
+      }
+      return {
+        ...prev,
+        biasMode: 'manual',
+      };
+    });
+  };
 
   const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -370,7 +447,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
     const isAdding = addingLevelKey === key;
 
     return (
-      <div className="py-2.5 border-b border-app/50 last:border-b-0">
+      <div className="py-2.5 border-b border-app last:border-b-0">
         <div className="flex items-center justify-between mb-2">
           <div className="flex items-center gap-2">
             <span className="text-xs font-semibold text-app-main uppercase tracking-wider">
@@ -467,12 +544,12 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
               return (
                 <div
                   key={entryId}
-                  className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 p-2 rounded bg-app-secondary/50 border border-app hover:border-app-secondary transition-colors"
+                  className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 p-2 rounded bg-app-secondary border border-app transition-colors"
                 >
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs min-w-0 flex-1">
                     {/* Exact Price/Range in Mono font */}
                     {!isLevelMissing ? (
-                      <span className="font-mono font-bold text-app-main tabular-nums bg-app-main px-2 py-0.5 rounded border border-app/60">
+                      <span className="font-mono font-bold text-app-main tabular-nums bg-app-main px-2 py-0.5 rounded border border-app">
                         {entry.level}
                       </span>
                     ) : (
@@ -606,16 +683,37 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
     <section
       ref={sectionRef}
       id={`section-${timeframe}`}
-      className="border border-app rounded-lg bg-app-main mb-3 transition-colors shadow-2xs overflow-hidden"
+      data-timeframe-confirmed={singleAlignedCue ? singleAlignedCue : undefined}
+      className={`border rounded-lg bg-app-main mb-3 transition-all shadow-2xs overflow-hidden ${
+        singleAlignedCue === 'Bullish'
+          ? `border-emerald-500 ring-2 ring-emerald-500/25 ${!isAnimationPaused ? 'duration-300 motion-reduce:transition-none' : ''}`
+          : singleAlignedCue === 'Bearish'
+          ? `border-rose-500 ring-2 ring-rose-500/25 ${!isAnimationPaused ? 'duration-300 motion-reduce:transition-none' : ''}`
+          : 'border-app'
+      }`}
     >
       {/* Timeframe Header Bar (Always visible) */}
-      <div className="p-3 sm:p-4 bg-app-secondary border-b border-app/60 space-y-2.5">
+      <div className="p-3 sm:p-4 bg-app-secondary border-b border-app space-y-2.5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-base sm:text-lg font-bold text-app-main tracking-tight">
-                {timeframe} Overall
+                {getTimeframeDisplayLabel(timeframe)} Overall
               </h3>
+
+              {singleAlignedCue && (
+                <span
+                  data-testid={`timeframe-confirmed-cue-${timeframe}`}
+                  className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded border ${
+                    singleAlignedCue === 'Bullish'
+                      ? 'text-bullish bg-emerald-pale border-emerald-500/40'
+                      : 'text-bearish bg-bearish-pale border-rose-500/40'
+                  }`}
+                >
+                  <Check className="w-3 h-3" />
+                  Confirmed {singleAlignedCue}
+                </span>
+              )}
 
               {isExpanded && data.isSaved && !deepSaveSuccessMsg && (
                 <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-theme bg-emerald-pale px-2 py-0.5 rounded">
@@ -647,8 +745,43 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
             </button>
           </div>
 
-          {/* Bias Buttons (Always visible even when deep analysis is collapsed) */}
+          {/* Bias Mode Toggle (Auto/Manual) + Bias Buttons */}
           <div className="flex items-center gap-1.5 flex-wrap justify-between md:justify-end">
+            {showAutoManualBiasControls && (
+              <div
+                className="inline-flex items-center rounded border border-app bg-app-main p-0.5 text-[10px] font-semibold"
+                role="group"
+                aria-label={`${timeframe} Bias Mode`}
+              >
+                <button
+                  type="button"
+                  data-testid={`bias-mode-auto-${timeframe}`}
+                  onClick={() => handleToggleBiasMode('auto')}
+                  className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+                    effectiveBiasMode === 'auto'
+                      ? 'bg-emerald-theme text-white'
+                      : 'text-app-secondary hover:text-app-main'
+                  }`}
+                  title="Derive timeframe bias automatically when Swing, Internal, and Fractal are Confirmed and aligned"
+                >
+                  Auto
+                </button>
+                <button
+                  type="button"
+                  data-testid={`bias-mode-manual-${timeframe}`}
+                  onClick={() => handleToggleBiasMode('manual')}
+                  className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+                    effectiveBiasMode === 'manual'
+                      ? 'bg-slate-700 text-white dark:bg-slate-600'
+                      : 'text-app-secondary hover:text-app-main'
+                  }`}
+                  title="Manually override timeframe overall bias"
+                >
+                  Manual
+                </button>
+              </div>
+            )}
+
             <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap">
               {(['Bullish', 'Neutral', 'Bearish', 'Not sure'] as const).map((b) => {
                 const isSelected = data.overallBias === b;
@@ -669,7 +802,17 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                   <button
                     key={b}
                     type="button"
-                    onClick={() => onChangeOverallBias(b)}
+                    onClick={() => {
+                      if (effectiveBiasMode === 'auto') {
+                        onUpdateField((prev) => ({
+                          ...prev,
+                          biasMode: 'manual',
+                          overallBias: b,
+                        }));
+                      } else {
+                        onChangeOverallBias(b);
+                      }
+                    }}
                     className={`px-2.5 py-1 text-xs sm:text-xs rounded border transition-colors whitespace-nowrap ${selectedStyle}`}
                   >
                     {b}
@@ -693,7 +836,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
 
         {/* Compact Information Summary (Structure alignment, Opening Candle, Liquidity Taken) */}
         {deepVis?.timeframeInfoSection !== false && (
-          <div className="pt-2 border-t border-app/50 flex flex-wrap items-center gap-2 text-xs">
+          <div className="pt-2 border-t border-app flex flex-wrap items-center gap-2 text-xs">
             {/* Structure Alignment Status */}
             <span
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border ${
@@ -746,7 +889,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
       </div>
 
       {/* Deep Analysis Body (Kept mounted to preserve unsaved form inputs, but completely hidden when collapsed) */}
-      <div className={isExpanded ? "p-3.5 sm:p-5 bg-app-main divide-y divide-app/50" : "hidden"} aria-hidden={!isExpanded}>
+      <div className={isExpanded ? "p-3.5 sm:p-5 bg-app-main divide-y divide-[var(--border-color)]" : "hidden"} aria-hidden={!isExpanded}>
         {/* Visible General Supply & Demand summary badges inside deep analysis body */}
         {visibleSupplyDemandLevels.length > 0 && (
           <div className="pb-3 flex flex-wrap items-center gap-2 text-xs">
@@ -941,39 +1084,45 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
           )}
 
           {/* 3, 4, 5. Swing, Internal & Fractal Structure Columns */}
-          <div className="py-4">
+          <div className="py-4 space-y-2.5">
+            <p className="text-[11px] text-app-secondary">
+              Structure events are user-recorded: Swing BOS marks continuation and MSS marks a candle-close reversal; Internal tracks iBOS/MSS; Fractal (CHoCH) tracks character shifts.
+            </p>
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
               {/* 3. SWING Structure */}
               {deepVis?.swingStructure !== false && (
-                <StructureTracker
-                  label="SWING"
-                  direction={data.swing.direction}
-                  confirmation={data.swing.confirmation}
-                  high={data.swing.high}
-                  low={data.swing.low}
-                  brokenLevel={data.swing.bosAt}
-                  history={data.swing.history}
-                  showTrackingControls={deepVis?.structureTrackingControls !== false}
-                  showHistory={deepVis?.structureHistory !== false}
-                  onChange={(updated) =>
-                    onUpdateField((prev) => ({
-                      ...prev,
-                      swing: {
-                        direction: updated.direction,
-                        confirmation: updated.confirmation,
-                        high: updated.high,
-                        low: updated.low,
-                        bosAt: updated.brokenLevel,
-                        history: updated.history,
-                      },
-                    }))
-                  }
-                />
+                <div data-testid={`tf-deep-${timeframe}-swing`}>
+                  <StructureTracker
+                    label="SWING"
+                    direction={data.swing.direction}
+                    confirmation={data.swing.confirmation}
+                    high={data.swing.high}
+                    low={data.swing.low}
+                    brokenLevel={data.swing.bosAt}
+                    history={data.swing.history}
+                    showTrackingControls={deepVis?.structureTrackingControls !== false}
+                    showHistory={deepVis?.structureHistory !== false}
+                    onChange={(updated) =>
+                      updateWithAutoBias((prev) => ({
+                        ...prev,
+                        swing: {
+                          direction: updated.direction,
+                          confirmation: updated.confirmation,
+                          high: updated.high,
+                          low: updated.low,
+                          bosAt: updated.brokenLevel,
+                          history: updated.history,
+                        },
+                      }))
+                    }
+                  />
+                </div>
               )}
 
               {/* 4. INTERNAL Structure */}
               {deepVis?.internalStructure !== false && (
-                <StructureTracker
+                <div data-testid={`tf-deep-${timeframe}-internal`}>
+                  <StructureTracker
                   label="INTERNAL"
                   direction={data.internal.direction}
                   confirmation={data.internal.confirmation}
@@ -986,7 +1135,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                   fractalDirection={data.fractal.direction}
                   fractalLevel={data.fractal.fractalBosAt}
                   onChange={(updated) =>
-                    onUpdateField((prev) => ({
+                    updateWithAutoBias((prev) => ({
                       ...prev,
                       internal: {
                         direction: updated.direction,
@@ -999,7 +1148,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                     }))
                   }
                   onConfirmCHoCH={(chochEvent, newFractalDir, newFractalLevel) => {
-                    onUpdateField((prev) => ({
+                    updateWithAutoBias((prev) => ({
                       ...prev,
                       fractal: {
                         ...prev.fractal,
@@ -1081,47 +1230,62 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                       };
                     });
                   }}
-                />
+                  />
+                </div>
               )}
 
-              {/* 5. FRACTAL Structure */}
+              {/* 5. Fractal (CHoCH) Structure */}
               {deepVis?.fractalStructure !== false && (() => {
                 const fractalNorm = normalizeStructureDirectionAndConfirmation(
                   data.fractal.direction,
                   data.fractal.confirmation
                 );
+                const fractalRelation = data.fractal.swingRelation || '';
+                const contradictionNotice = checkFractalSwingContradiction(
+                  data.swing?.direction,
+                  fractalNorm.direction,
+                  fractalRelation
+                );
                 return (
-                <div className="p-3 rounded border border-app bg-app-secondary/50 space-y-2.5">
-                  <div className="text-xs font-bold uppercase tracking-wider text-app-main pb-1 border-b border-app/60 flex items-center justify-between gap-2 flex-wrap">
-                    <span>FRACTAL</span>
-                    {(fractalNorm.direction || fractalNorm.confirmation) && (
-                      <div className="flex items-center gap-1 flex-wrap">
-                        {fractalNorm.direction && (
-                          <span
-                            className={`text-[11px] font-semibold px-2 py-0.5 rounded ${
-                              fractalNorm.direction === 'Bullish'
-                                ? 'bg-emerald-pale text-bullish border border-emerald-500/30'
-                                : fractalNorm.direction === 'Bearish'
-                                ? 'bg-bearish-pale text-bearish border border-rose-500/30'
-                                : 'bg-slate-200 dark:bg-slate-700 text-app-main border border-slate-400/40'
-                            }`}
-                          >
-                            {fractalNorm.direction}
-                          </span>
-                        )}
-                        {fractalNorm.confirmation && (
-                          <span
-                            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border normal-case ${
-                              fractalNorm.confirmation === 'Confirmed'
-                                ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
-                                : 'bg-amber-100 dark:bg-amber-950/40 text-amber-theme border-amber-400/40'
-                            }`}
-                          >
-                            {fractalNorm.confirmation}
-                          </span>
-                        )}
-                      </div>
-                    )}
+                <div
+                  data-testid={`tf-deep-${timeframe}-fractal`}
+                  className="p-3 rounded border border-app bg-app-secondary space-y-2.5"
+                >
+                  <div className="pb-1 border-b border-app space-y-0.5">
+                    <div className="text-xs font-bold tracking-wider text-app-main flex items-center justify-between gap-2 flex-wrap">
+                      <span>Fractal (CHoCH)</span>
+                      {(fractalNorm.direction || fractalNorm.confirmation) && (
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {fractalNorm.direction && (
+                            <span
+                              className={`text-[11px] font-semibold px-2 py-0.5 rounded ${
+                                fractalNorm.direction === 'Bullish'
+                                  ? 'bg-emerald-pale text-bullish border border-emerald-500/30'
+                                  : fractalNorm.direction === 'Bearish'
+                                  ? 'bg-bearish-pale text-bearish border border-rose-500/30'
+                                  : 'bg-slate-200 dark:bg-slate-700 text-app-main border border-slate-400/40'
+                              }`}
+                            >
+                              {fractalNorm.direction}
+                            </span>
+                          )}
+                          {fractalNorm.confirmation && (
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border normal-case ${
+                                fractalNorm.confirmation === 'Confirmed'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                                  : 'bg-amber-100 dark:bg-amber-950/40 text-amber-theme border-amber-400/40'
+                              }`}
+                            >
+                              {fractalNorm.confirmation}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <div className="text-[10px] text-app-secondary font-normal">
+                      Sub-Internal CHoCH · Confirmations are user-recorded
+                    </div>
                   </div>
 
                   <div className="space-y-2">
@@ -1137,7 +1301,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                               key={dir}
                               type="button"
                               onClick={() =>
-                                onUpdateField((prev) => ({
+                                updateWithAutoBias((prev) => ({
                                   ...prev,
                                   fractal: {
                                     ...prev.fractal,
@@ -1175,7 +1339,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                               key={conf}
                               type="button"
                               onClick={() =>
-                                onUpdateField((prev) => ({
+                                updateWithAutoBias((prev) => ({
                                   ...prev,
                                   fractal: {
                                     ...prev.fractal,
@@ -1221,7 +1385,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
 
                     {/* Compact Fractal History Drawer (linked to CHoCH events) */}
                     {deepVis?.structureHistory !== false && (
-                      <div className="pt-1.5 border-t border-app/40">
+                      <div className="pt-1.5 border-t border-app">
                         <div className="flex items-center justify-between text-[11px] text-app-secondary">
                           <span className="font-medium">
                             Fractal Events ({data.fractal.history?.length || 0})
@@ -1237,7 +1401,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                             {data.fractal.history.map((evt) => (
                               <div
                                 key={evt.id}
-                                className="flex items-center justify-between p-1.5 rounded bg-app-main border border-app/60 text-[10px] font-mono"
+                                className="flex items-center justify-between p-1.5 rounded bg-app-main border border-app text-[10px] font-mono"
                               >
                                 <div className="flex items-center gap-1.5">
                                   <span className="px-1 py-0.2 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 font-bold">
@@ -1294,6 +1458,88 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                         )}
                       </div>
                     )}
+
+                    {/* Fractal (CHoCH) Optional Interpretation -> Pullback / Main Trend -> Relative to Swing */}
+                    <div className="pt-2 border-t border-app space-y-2">
+                      <div>
+                        <label
+                          htmlFor={`fractal-interp-${timeframe}`}
+                          className="block text-[11px] font-medium text-app-secondary mb-1"
+                        >
+                          Fractal Interpretation (Optional)
+                        </label>
+                        <textarea
+                          id={`fractal-interp-${timeframe}`}
+                          data-testid={`fractal-interpretation-${timeframe}`}
+                          rows={2}
+                          spellCheck
+                          autoCorrect="on"
+                          autoCapitalize="sentences"
+                          value={data.fractal.interpretation || ''}
+                          onChange={(e) =>
+                            onUpdateField((prev) => ({
+                              ...prev,
+                              fractal: {
+                                ...prev.fractal,
+                                interpretation: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="Optional note on whether this CHoCH marks a pullback or aligns with Swing..."
+                          className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600 focus:bg-app-main resize-y"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {(
+                            [
+                              { value: 'pullback', label: 'Pullback' },
+                              { value: 'main_trend', label: 'Main Trend' },
+                            ] as const
+                          ).map((opt) => {
+                            const isSel = fractalRelation === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                data-testid={`fractal-relation-${timeframe}-${opt.value}`}
+                                aria-pressed={isSel}
+                                onClick={() =>
+                                  onUpdateField((prev) => ({
+                                    ...prev,
+                                    fractal: {
+                                      ...prev.fractal,
+                                      swingRelation: isSel ? '' : opt.value,
+                                    },
+                                  }))
+                                }
+                                className={`py-1.5 px-2 min-h-[36px] text-xs rounded border transition-colors cursor-pointer ${
+                                  isSel
+                                    ? 'bg-emerald-pale text-bullish border-emerald-500 font-semibold'
+                                    : 'border-app text-app-secondary hover:bg-app-field'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="text-[11px] font-medium text-app-secondary">
+                          Relative to this timeframe&apos;s Swing.
+                        </div>
+                      </div>
+
+                      {contradictionNotice && (
+                        <div
+                          data-testid={`fractal-contradiction-${timeframe}`}
+                          className="p-2 rounded border border-amber-400/50 bg-amber-50/70 dark:bg-amber-950/30 text-[11px] text-amber-theme flex items-start gap-1.5"
+                        >
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{contradictionNotice}</span>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
                 );
@@ -1603,7 +1849,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
             </div>
 
             {/* Reset kept separated below primary action row */}
-            <div className="pt-2 border-t border-app/40 flex items-center justify-end">
+            <div className="pt-2 border-t border-app flex items-center justify-end">
               {!showResetConfirm ? (
                 <button
                   type="button"

@@ -1,9 +1,9 @@
 import {
+  ALL_TIMEFRAME_ORDER,
   AnalysisData,
   SavedReport,
   SavedTemplate,
   TimeframeId,
-  TIMEFRAME_ORDER,
 } from '../types/journal';
 import { supabase } from './supabase';
 import {
@@ -70,10 +70,12 @@ export function normalizeReportForContentComparison(report: Partial<SavedReport>
     majorLiquidityWatchlist: (report.majorLiquidityWatchlist || '').trim(),
     supplyDemandLevels: report.supplyDemandLevels || [],
     openingCandles: report.openingCandles || [],
+    retailStrategies: report.retailStrategies && report.retailStrategies.length > 0 ? report.retailStrategies : [],
     scenarios: report.scenarios || [],
     trades: report.trades || [],
     overallNotes: (report.overallNotes || '').trim(),
     visibilityConfig: report.visibilityConfig || null,
+    ...(report.focusConfig ? { focusConfig: report.focusConfig } : {}),
   };
   return JSON.stringify(content);
 }
@@ -252,7 +254,10 @@ export async function uploadReportToCloud(
 
     // 1. Upload any attached images to cloud storage if they haven't been uploaded yet
     const sanitizedTimeframes = { ...report.timeframes };
-    for (const tf of TIMEFRAME_ORDER) {
+    const tfKeys = Array.from(
+      new Set([...ALL_TIMEFRAME_ORDER, ...Object.keys(sanitizedTimeframes || {})])
+    ) as TimeframeId[];
+    for (const tf of tfKeys) {
       const imgId = sanitizedTimeframes[tf]?.chartImageId;
       if (imgId && !imgId.includes('/')) {
         const localDataUrl = await getImage(imgId);
@@ -260,12 +265,30 @@ export async function uploadReportToCloud(
           const cloudPath = await uploadChartImageToCloud(userId, imgId, localDataUrl);
           if (cloudPath) {
             sanitizedTimeframes[tf] = {
-              ...sanitizedTimeframes[tf],
+              ...sanitizedTimeframes[tf]!,
               chartImageId: cloudPath,
             };
           }
         }
       }
+    }
+
+    let sanitizedRetailStrategies = report.retailStrategies;
+    if (Array.isArray(report.retailStrategies) && report.retailStrategies.length > 0) {
+      sanitizedRetailStrategies = await Promise.all(
+        report.retailStrategies.map(async (entry) => {
+          if (entry.chartImageId && !entry.chartImageId.includes('/')) {
+            const localDataUrl = await getImage(entry.chartImageId);
+            if (localDataUrl && localDataUrl.startsWith('data:image')) {
+              const cloudPath = await uploadChartImageToCloud(userId, entry.chartImageId, localDataUrl);
+              if (cloudPath) {
+                return { ...entry, chartImageId: cloudPath };
+              }
+            }
+          }
+          return entry;
+        })
+      );
     }
 
     const localRevision = (report as SavedReport & { revision?: number }).revision || 1;
@@ -322,6 +345,7 @@ export async function uploadReportToCloud(
     const payload: SavedReport = {
       ...report,
       timeframes: sanitizedTimeframes,
+      ...(sanitizedRetailStrategies !== undefined ? { retailStrategies: sanitizedRetailStrategies } : {}),
       revision: targetRevision,
       baseCloudRevision: targetRevision,
       lastCloudRevision: targetRevision,
@@ -993,11 +1017,11 @@ export async function migrateLocalDataToCloud(
 
     // Remap local image IDs to cloud paths in payload
     const updatedTfs = { ...rep.timeframes };
-    for (const tf of TIMEFRAME_ORDER) {
+    for (const tf of ALL_TIMEFRAME_ORDER) {
       const imgId = updatedTfs[tf]?.chartImageId;
       if (imgId && imageMap.has(imgId)) {
         updatedTfs[tf] = {
-          ...updatedTfs[tf],
+          ...updatedTfs[tf]!,
           chartImageId: imageMap.get(imgId),
         };
       }

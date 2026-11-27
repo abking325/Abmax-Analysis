@@ -12,8 +12,11 @@ import { AuthModal } from './components/AuthModal';
 import { MigrationModal } from './components/MigrationModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { NotificationCentreModal } from './components/NotificationCentreModal';
+import { ReportDetailsModal } from './components/ReportDetailsModal';
 import { hasMeaningfulAnalysisWork } from './utils/analysisUtils';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { MonitoringProvider, useMonitoring } from './context/MonitoringContext';
 import {
   onUpdateAvailable,
   onInstallable,
@@ -21,6 +24,7 @@ import {
   applyPwaUpdate,
 } from './services/pwaService';
 import {
+  ALL_TIMEFRAME_ORDER,
   AnalysisData,
   DEFAULT_INSTRUMENTS_CONFIG,
   DEFAULT_JOURNAL_VISIBILITY_CONFIG,
@@ -31,10 +35,15 @@ import {
   JournalLaunchContext,
   JournalVisibilityConfig,
   PerformanceVisibilityConfig,
+  ReviewPeriodType,
   SavedReport,
+  TIMEFRAME_ORDER,
+  TimeframeId,
   WorkspaceVisibilityConfig,
+  createEmptyTimeframeData,
   createInitialAnalysisData,
   getEnabledInstrumentSymbols,
+  normalizeAppFeaturePreferences,
   normalizeInstrumentsConfig,
 } from './types/journal';
 import {
@@ -43,6 +52,7 @@ import {
   getAllReports,
   getDraft,
   getReportById,
+  getUserFeaturePreferences,
   getUserInstrumentsConfig,
   getUserJournalVisibilityConfig,
   getUserPerformanceVisibilityConfig,
@@ -77,8 +87,49 @@ import {
   registerBackHandler,
 } from './utils/backNavigation';
 
-function MainApp() {
+function applyDefaultBiasModeToFreshAnalysis(
+  analysis: AnalysisData,
+  biasMode: 'auto' | 'manual'
+): AnalysisData {
+  const nextTimeframes = { ...analysis.timeframes };
+  for (const tf of ALL_TIMEFRAME_ORDER) {
+    if (nextTimeframes[tf] || (TIMEFRAME_ORDER as TimeframeId[]).includes(tf)) {
+      nextTimeframes[tf] = {
+        ...(nextTimeframes[tf] || createEmptyTimeframeData(tf)),
+        biasMode,
+      };
+    }
+  }
+  return {
+    ...analysis,
+    timeframes: nextTimeframes,
+  };
+}
+
+function MainAppWorkspace({
+  reportsList,
+  setReportsList,
+  onResetMonitoring,
+}: {
+  reportsList: SavedReport[];
+  setReportsList: React.Dispatch<React.SetStateAction<SavedReport[]>>;
+  onResetMonitoring: () => void;
+}) {
   const { user, isPasswordRecovery, isRecoveryLinkExpired, oauthError, consumeOAuthReturnView } = useAuth();
+  const {
+    featurePreferences,
+    applySyncedFeaturePreferences,
+    notifications,
+    unreadCount,
+    isNotificationCentreOpen,
+    setIsNotificationCentreOpen,
+    emitNotification,
+    markAsRead,
+    markAllAsRead,
+    clearNotifications,
+    snoozeReviewReminder,
+    dismissNotification,
+  } = useMonitoring();
   const accountId = user?.id || 'local';
   const initialSession = sessionManager.loadSession(accountId);
 
@@ -116,8 +167,15 @@ function MainApp() {
   });
 
   const [settingsInitialTab, setSettingsInitialTab] = useState<
-    'general' | 'admin' | 'journal_visibility' | 'performance_visibility' | 'instruments'
+    | 'general'
+    | 'display_workflow'
+    | 'strategies'
+    | 'admin'
+    | 'journal_visibility'
+    | 'performance_visibility'
+    | 'instruments'
   >('general');
+  const [settingsIsElevated, setSettingsIsElevated] = useState(false);
 
   const [currentAnalysis, setCurrentAnalysis] = useState<AnalysisData>(() =>
     createInitialAnalysisData('XAUUSD', DEFAULT_VISIBILITY_CONFIG)
@@ -129,7 +187,6 @@ function MainApp() {
   const [isBoundToReport, setIsBoundToReport] = useState<boolean>(() => {
     return Boolean(initialSession?.isBoundToReport || initialSession?.isEditingExistingReport);
   });
-  const [reportsList, setReportsList] = useState<SavedReport[]>([]);
   const analysisFlushHandlerRef = useRef<(() => Promise<void>) | null>(null);
 
   // Cold start splash state (genuine cold launch / full restart only)
@@ -186,6 +243,20 @@ function MainApp() {
   // Trade <-> Journal deep-link request coordination
   const [journalLaunchRequest, setJournalLaunchRequest] = useState<JournalLaunchContext | null>(null);
   const journalLaunchSeqRef = useRef(0);
+
+  // Performance -> Source Report scenario drilldown overlay
+  const [performanceDrilldown, setPerformanceDrilldown] = useState<{
+    reportId: string;
+    scenarioId: string;
+  } | null>(null);
+
+  // Notification / Performance -> Reports final review deep-link coordination
+  const [pendingReviewRequest, setPendingReviewRequest] = useState<{
+    dateKey: string;
+    periodType: ReviewPeriodType;
+    requestId: number;
+  } | null>(null);
+  const pendingReviewSeqRef = useRef(0);
 
   // Animation pause state (persisted in localStorage)
   const [isAnimationPaused, setIsAnimationPaused] = useState<boolean>(() => {
@@ -320,8 +391,41 @@ function MainApp() {
     setReportDetailsCloseTrigger((prev) => prev + 1);
   }, []);
 
+  // Global listener for elevated Settings shortcuts (e.g. Manage Strategies inside Trade/Scenario modals)
+  useEffect(() => {
+    const handleOpenSettingsEvent = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          tab?:
+            | 'general'
+            | 'display_workflow'
+            | 'strategies'
+            | 'admin'
+            | 'journal_visibility'
+            | 'performance_visibility'
+            | 'instruments';
+          elevated?: boolean;
+        }>
+      ).detail;
+      if (detail?.tab) {
+        setSettingsInitialTab(detail.tab);
+      }
+      setSettingsIsElevated(Boolean(detail?.elevated));
+      setIsSettingsModalOpen(true);
+    };
+    window.addEventListener('abmax:open-settings', handleOpenSettingsEvent);
+    return () => window.removeEventListener('abmax:open-settings', handleOpenSettingsEvent);
+  }, []);
+
   // Navigate helper that flushes active Analysis work, scrolls window to top, and switches view safely
   const navigateTo = useCallback(async (view: ActiveView) => {
+    if (activeView === 'performance' && performanceDrilldown) {
+      setPerformanceDrilldown(null);
+      if (view === 'performance') {
+        return;
+      }
+    }
+
     if (activeView === 'reports' && isReportDetailsOpen) {
       if (view === 'reports') {
         // User clicked "Reports" button in header while inside report details:
@@ -372,7 +476,7 @@ function MainApp() {
     );
     sessionManager.flushNow();
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
-  }, [activeView, handleCloseReportDetails, isBoundToReport, isEditingExistingReport, isReportDetailsOpen]);
+  }, [activeView, handleCloseReportDetails, isBoundToReport, isEditingExistingReport, isReportDetailsOpen, performanceDrilldown]);
 
   const handleLaunchJournalFromTrade = useCallback(
     (ctx: Omit<JournalLaunchContext, 'requestId'>) => {
@@ -721,6 +825,9 @@ function MainApp() {
     };
   }, [user?.id, refreshStorageData]);
 
+  const lastCloudFeaturePrefsAtRef = useRef<number | undefined>(undefined);
+  const lastUploadedFeaturePrefsAtRef = useRef<number | undefined>(undefined);
+
   // When active account changes, load that account's scoped instruments config and fetch cloud preferences if signed in
   useEffect(() => {
     const userId = user?.id;
@@ -759,12 +866,41 @@ function MainApp() {
             if (mounted) setInstrumentsConfig(saved);
           }
         }
+        if (cloudPref?.preferences?.featurePreferences) {
+          const normalizedCloudFP = normalizeAppFeaturePreferences(
+            cloudPref.preferences.featurePreferences
+          );
+          const localFP = await getUserFeaturePreferences(userId);
+          const localTime = localFP.updatedAt || 0;
+          const cloudTime = normalizedCloudFP.updatedAt || 0;
+          if (cloudTime > localTime || !localFP.updatedAt) {
+            const applied = await applySyncedFeaturePreferences(normalizedCloudFP);
+            lastCloudFeaturePrefsAtRef.current = applied.updatedAt;
+          }
+        }
       });
     }
     return () => {
       mounted = false;
     };
-  }, [user?.id]);
+  }, [user?.id, applySyncedFeaturePreferences]);
+
+  // Sync updated featurePreferences to cloud when changed locally by user
+  useEffect(() => {
+    const userId = user?.id;
+    const updatedAt = featurePreferences.updatedAt;
+    if (!userId || !updatedAt) return;
+    if (
+      updatedAt === lastCloudFeaturePrefsAtRef.current ||
+      updatedAt === lastUploadedFeaturePrefsAtRef.current
+    ) {
+      return;
+    }
+    lastUploadedFeaturePrefsAtRef.current = updatedAt;
+    void uploadPreferencesToCloud(userId, theme, {
+      featurePreferences,
+    });
+  }, [user?.id, theme, featurePreferences]);
 
   const handleUpdateVisibilityConfig = (newCfg: WorkspaceVisibilityConfig) => {
     setVisibilityConfig(newCfg);
@@ -849,11 +985,20 @@ function MainApp() {
     sessionStateRef.current.reportsUI = undefined;
     sessionStateRef.current.tradeModalDraft = undefined;
     await refreshStorageData();
+    onResetMonitoring();
   };
 
   const handleOpenSettingsWithTab = (
-    tab: 'general' | 'admin' | 'journal_visibility' | 'performance_visibility' | 'instruments' = 'general'
+    tab:
+      | 'general'
+      | 'display_workflow'
+      | 'strategies'
+      | 'admin'
+      | 'journal_visibility'
+      | 'performance_visibility'
+      | 'instruments' = 'general'
   ) => {
+    setSettingsIsElevated(false);
     setSettingsInitialTab(tab);
     setIsSettingsModalOpen(true);
   };
@@ -898,7 +1043,10 @@ function MainApp() {
       setShowReplaceDraftDialog(true);
     } else {
       const defaultPair = getEnabledInstrumentSymbols(instrumentsConfig)[0] || 'XAUUSD';
-      const fresh = createInitialAnalysisData(defaultPair, visibilityConfig);
+      const fresh = applyDefaultBiasModeToFreshAnalysis(
+        createInitialAnalysisData(defaultPair, visibilityConfig),
+        featurePreferences.defaultTimeframeBiasMode
+      );
       setCurrentAnalysis(fresh);
       setIsEditingExistingReport(false);
       setIsBoundToReport(false);
@@ -917,7 +1065,10 @@ function MainApp() {
     await clearDraft();
     setSavedDraft(null);
     const defaultPair = getEnabledInstrumentSymbols(instrumentsConfig)[0] || 'XAUUSD';
-    const fresh = createInitialAnalysisData(defaultPair, visibilityConfig);
+    const fresh = applyDefaultBiasModeToFreshAnalysis(
+      createInitialAnalysisData(defaultPair, visibilityConfig),
+      featurePreferences.defaultTimeframeBiasMode
+    );
     setCurrentAnalysis(fresh);
     setIsEditingExistingReport(false);
     setIsBoundToReport(false);
@@ -1156,7 +1307,7 @@ function MainApp() {
         </div>
       )}
 
-      {/* Compact Header with scroll hide / reveal, Theme Switch & Settings Control */}
+      {/* Compact Header with scroll hide / reveal, Notification Bell, Theme Switch & Settings Control */}
       <Header
         activeView={activeView}
         onNavigate={navigateTo}
@@ -1165,7 +1316,9 @@ function MainApp() {
         onToggleTheme={toggleTheme}
         hasUnsavedDraft={hasResumableSession}
         hidden={isOrganizedReportViewActive}
-        isReportDetailsOpen={isReportDetailsOpen}
+        isReportDetailsOpen={isReportDetailsOpen || Boolean(performanceDrilldown)}
+        unreadNotificationsCount={unreadCount}
+        onOpenNotifications={() => setIsNotificationCentreOpen(true)}
       />
 
       {/* Main Content Area - Shows only the selected view */}
@@ -1227,6 +1380,9 @@ function MainApp() {
             onSessionUIChange={handleSessionUIChange}
             onAnalysisDataChange={handleAnalysisDataChange}
             instrumentsConfig={instrumentsConfig}
+            featurePreferences={featurePreferences}
+            onEmitNotification={emitNotification}
+            isAnimationPaused={isAnimationPaused}
           />
         )}
 
@@ -1252,6 +1408,8 @@ function MainApp() {
             onLaunchJournalFromTrade={handleLaunchJournalFromTrade}
             onSavePreparationJournal={handleSavePreparationJournal}
             instrumentsConfig={instrumentsConfig}
+            pendingReviewRequest={pendingReviewRequest}
+            onConsumePendingReviewRequest={() => setPendingReviewRequest(null)}
           />
         )}
 
@@ -1263,6 +1421,7 @@ function MainApp() {
             onUpdateReport={handleUpdateReportDirectly}
             onLaunchJournalFromTrade={handleLaunchJournalFromTrade}
             onSavePreparationJournal={handleSavePreparationJournal}
+            isAnimationPaused={isAnimationPaused}
             onOpenReport={(reportId) => {
               const matched = reportsList.find((r) => r.id === reportId);
               sessionStateRef.current.reportsUI = {
@@ -1308,13 +1467,64 @@ function MainApp() {
               };
               navigateTo('reports');
             }}
+            onOpenReportAtScenario={(reportId, scenarioId) =>
+              setPerformanceDrilldown({ reportId, scenarioId })
+            }
+            onOpenReviewModal={(periodType, periodKey) => {
+              pendingReviewSeqRef.current += 1;
+              setPendingReviewRequest({
+                dateKey: periodKey,
+                periodType,
+                requestId: pendingReviewSeqRef.current,
+              });
+              void navigateTo('reports');
+            }}
             userId={user?.id}
             performanceVisibilityConfig={performanceVisibilityConfig}
             onOpenSettings={handleOpenSettingsWithTab}
+            onNavigateToAnalysis={handleStartAnalysisClick}
             instrumentsConfig={instrumentsConfig}
           />
         )}
       </div>
+
+      {/* Performance Scenario Drilldown Overlay (keeps PerformanceView & scroll/filter mounted underneath) */}
+      {activeView === 'performance' && performanceDrilldown && (() => {
+        const matched = reportsList.find((r) => r.id === performanceDrilldown.reportId) || null;
+        if (!matched) return null;
+        const sourceRep = matched.copiedFromId
+          ? reportsList.find((r) => r.id === matched.copiedFromId)
+          : undefined;
+        return (
+          <ReportDetailsModal
+            isOpen={true}
+            onClose={() => setPerformanceDrilldown(null)}
+            report={matched}
+            initialScenarioId={performanceDrilldown.scenarioId}
+            returnActionLabel="Back to Performance"
+            copiedFromTitle={
+              sourceRep ? sourceRep.title?.trim() || `${sourceRep.pair} Analysis` : undefined
+            }
+            onModify={async (rep) => {
+              setPerformanceDrilldown(null);
+              await handleModifyReport(rep);
+            }}
+            onCopy={handleCopyReport}
+            onDelete={async (id) => {
+              setPerformanceDrilldown(null);
+              await handleDeleteReport(id);
+            }}
+            onUpdateReport={handleUpdateReportDirectly}
+            onLaunchJournalFromTrade={(ctx) => {
+              setPerformanceDrilldown(null);
+              handleLaunchJournalFromTrade(ctx);
+            }}
+            onSavePreparationJournal={handleSavePreparationJournal}
+            scenarioView={featurePreferences.scenarioView}
+            scenarioSortMode={featurePreferences.scenarioSortMode}
+          />
+        );
+      })()}
 
       {/* Replace Unfinished Work Confirmation Dialog */}
       {showReplaceDraftDialog && (
@@ -1365,7 +1575,10 @@ function MainApp() {
       {/* Settings Modal (Account, Theme under General, Admin Panel Workspace Visibility, Candle Animation) */}
       <SettingsModal
         isOpen={isSettingsModalOpen}
-        onClose={() => setIsSettingsModalOpen(false)}
+        onClose={() => {
+          setIsSettingsModalOpen(false);
+          setSettingsIsElevated(false);
+        }}
         theme={theme}
         effectiveTheme={effectiveTheme}
         onChangeTheme={setTheme}
@@ -1385,6 +1598,7 @@ function MainApp() {
         onChangeInstrumentsConfig={handleUpdateInstrumentsConfig}
         onAccountDataReset={handleAccountDataResetCompleted}
         initialTab={settingsInitialTab}
+        isElevated={settingsIsElevated}
       />
 
       {/* Local to Cloud Journal Migration Modal */}
@@ -1393,6 +1607,53 @@ function MainApp() {
         onClose={() => setIsMigrationModalOpen(false)}
         onMigrationComplete={() => {
           refreshStorageData();
+        }}
+      />
+
+      {/* Notification Centre Modal */}
+      <NotificationCentreModal
+        isOpen={isNotificationCentreOpen}
+        onClose={() => setIsNotificationCentreOpen(false)}
+        notifications={notifications}
+        onMarkRead={markAsRead}
+        onMarkAllRead={markAllAsRead}
+        onClearAll={clearNotifications}
+        onSnoozeReminder={snoozeReviewReminder}
+        onDismissNotification={dismissNotification}
+        onOpenDeepLink={(notification) => {
+          void markAsRead(notification.id, true);
+          setIsNotificationCentreOpen(false);
+          const target = notification.deepLink;
+          if (!target) return;
+          if (target.view === 'analysis') {
+            if (target.reportId) {
+              const matched = reportsList.find((r) => r.id === target.reportId);
+              if (matched) {
+                sessionStateRef.current.reportsUI = {
+                  selectedPair: matched.pair || 'All',
+                  searchQuery: '',
+                  activeReportDetailsId: matched.id,
+                };
+                void navigateTo('reports');
+                return;
+              }
+            }
+            void navigateTo('analysis');
+          } else if (target.view === 'live') {
+            void navigateTo('live');
+          } else if (target.view === 'reports') {
+            if (target.reviewDate) {
+              pendingReviewSeqRef.current += 1;
+              setPendingReviewRequest({
+                dateKey: target.reviewDate,
+                periodType: 'daily',
+                requestId: pendingReviewSeqRef.current,
+              });
+            }
+            void navigateTo('reports');
+          } else if (target.view === 'performance') {
+            void navigateTo('performance');
+          }
         }}
       />
 
@@ -1461,6 +1722,26 @@ function MainApp() {
         </div>
       )}
     </div>
+  );
+}
+
+function MainApp() {
+  const { user } = useAuth();
+  const [reportsList, setReportsList] = useState<SavedReport[]>([]);
+  const [monitoringResetSeq, setMonitoringResetSeq] = useState(0);
+
+  return (
+    <MonitoringProvider
+      key={`${user?.id || 'local'}_${monitoringResetSeq}`}
+      userId={user?.id}
+      reports={reportsList}
+    >
+      <MainAppWorkspace
+        reportsList={reportsList}
+        setReportsList={setReportsList}
+        onResetMonitoring={() => setMonitoringResetSeq((s) => s + 1)}
+      />
+    </MonitoringProvider>
   );
 }
 

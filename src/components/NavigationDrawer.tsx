@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import {
   Activity,
+  Bell,
   BookOpen,
   TrendingUp,
   Settings,
@@ -16,6 +17,8 @@ interface NavigationDrawerProps {
   activeView: ActiveView;
   onNavigate: (view: ActiveView) => void;
   onOpenSettings: () => void;
+  unreadNotificationsCount?: number;
+  onOpenNotifications?: () => void;
 }
 
 export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
@@ -24,6 +27,8 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
   activeView,
   onNavigate,
   onOpenSettings,
+  unreadNotificationsCount = 0,
+  onOpenNotifications,
 }) => {
   const drawerRef = useRef<HTMLDivElement>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
@@ -165,6 +170,34 @@ export const NavigationDrawer: React.FC<NavigationDrawerProps> = ({
                 </button>
               );
             })}
+
+            {onOpenNotifications && (
+              <button
+                type="button"
+                onClick={() => handleItemClick(onOpenNotifications)}
+                className="w-full flex items-center justify-between px-3.5 py-3 rounded-lg text-left text-app-main hover:bg-app-field transition-colors cursor-pointer group"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-8 h-8 rounded-md flex items-center justify-center shrink-0 bg-app-field text-app-secondary group-hover:text-app-main">
+                    <Bell className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium leading-tight flex items-center gap-2">
+                      <span>Notifications</span>
+                      {unreadNotificationsCount > 0 && (
+                        <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-emerald-600 text-white">
+                          {unreadNotificationsCount}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-app-secondary truncate mt-0.5">
+                      Price alerts, alignment updates &amp; review reminders
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 shrink-0 text-app-secondary opacity-40 group-hover:opacity-100" />
+              </button>
+            )}
           </nav>
         </div>
 
