@@ -15,6 +15,7 @@ import {
   normalizeScenarioMeta,
   PlannedScenario,
   RecordedTrade,
+  RetailStrategyEntry,
   SCENARIO_GRADE_OPTIONS,
   ScenarioDisplayView,
   ScenarioExecution,
@@ -39,6 +40,8 @@ interface PlannedScenariosSectionProps {
   scenarioView?: ScenarioDisplayView;
   scenarioSortMode?: ScenarioSortMode;
   trades?: RecordedTrade[];
+  retailStrategies?: RetailStrategyEntry[];
+  showExplanations?: boolean;
   onTakenScenario?: (scenario: PlannedScenario) => void;
   onViewScenarioTrades?: (scenario: PlannedScenario, linkedTrades: RecordedTrade[]) => void;
   onUpdateScenarioOutcome?: (scenarioId: string, outcome: TradeOutcome) => Promise<void> | void;
@@ -59,6 +62,8 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
   scenarioView = 'classic',
   scenarioSortMode = 'number',
   trades = [],
+  retailStrategies = [],
+  showExplanations = false,
   onTakenScenario,
   onViewScenarioTrades,
   onUpdateScenarioOutcome,
@@ -74,9 +79,23 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
   );
   // Isolated editable copies so live scenario edits never mutate saved scenarios until Save is pressed
   const [editingDrafts, setEditingDrafts] = useState<Record<string, PlannedScenario>>({});
+  const [activeNewScenarioId, setActiveNewScenarioId] = useState<string | null>(null);
   const editingOriginalsRef = useRef<Record<string, PlannedScenario>>({});
   const newlyCreatedIdsRef = useRef<Set<string>>(new Set());
   const scenarioCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const scrollToScenarioCard = (id: string) => {
+    if (typeof window === 'undefined') return;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const el = scenarioCardRefs.current[id];
+        if (!el) return;
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const focusable = el.querySelector<HTMLElement>('select, input, textarea');
+        focusable?.focus({ preventScroll: true });
+      });
+    });
+  };
 
   const onExpandedMapChangeRef = useRef(onExpandedMapChange);
   useEffect(() => {
@@ -98,12 +117,27 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
     return map;
   }, [trades]);
 
-  const displayedScenarios = useMemo(
-    () => sortScenariosByPreference(scenarios, scenarioSortMode),
-    [scenarios, scenarioSortMode]
-  );
+  const displayedScenarios = useMemo(() => {
+    const sorted = sortScenariosByPreference(scenarios, scenarioSortMode);
+    if (!activeNewScenarioId) return sorted;
+    const pinnedNew = sorted.find((s) => s.id === activeNewScenarioId && !s.isSaved);
+    if (!pinnedNew) return sorted;
+    return [pinnedNew, ...sorted.filter((s) => s.id !== pinnedNew.id)];
+  }, [scenarios, scenarioSortMode, activeNewScenarioId]);
 
   const handleAddScenario = () => {
+    const existingUnsavedNewId =
+      activeNewScenarioId && scenarios.some((s) => s.id === activeNewScenarioId && !s.isSaved)
+        ? activeNewScenarioId
+        : scenarios.find((s) => !s.isSaved && newlyCreatedIdsRef.current.has(s.id))?.id || null;
+
+    if (existingUnsavedNewId) {
+      setActiveNewScenarioId(existingUnsavedNewId);
+      setExpandedMap((prev) => ({ ...prev, [existingUnsavedNewId]: true }));
+      scrollToScenarioCard(existingUnsavedNewId);
+      return;
+    }
+
     const nextIndex = scenarios.length + 1;
     const now = Date.now();
     const newScenario: PlannedScenario = {
@@ -125,10 +159,12 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
       updatedAt: now,
     };
     newlyCreatedIdsRef.current.add(newScenario.id);
+    setActiveNewScenarioId(newScenario.id);
     editingOriginalsRef.current[newScenario.id] = deepClone(newScenario);
     setEditingDrafts((prev) => ({ ...prev, [newScenario.id]: deepClone(newScenario) }));
     onChange([...scenarios, newScenario]);
     setExpandedMap((prev) => ({ ...prev, [newScenario.id]: true }));
+    scrollToScenarioCard(newScenario.id);
   };
 
   const handleEditScenario = (id: string) => {
@@ -213,6 +249,7 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
     });
     delete editingOriginalsRef.current[id];
     newlyCreatedIdsRef.current.delete(id);
+    setActiveNewScenarioId((prev) => (prev === id ? null : prev));
 
     if (isNew) {
       const filtered = scenarios.filter((s) => s.id !== id).map((s, idx) => ({
@@ -248,6 +285,7 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
     });
     delete editingOriginalsRef.current[id];
     newlyCreatedIdsRef.current.delete(id);
+    setActiveNewScenarioId((prev) => (prev === id ? null : prev));
     const filtered = scenarios.filter((s) => s.id !== id);
     const renumbered = filtered.map((s, idx) => ({
       ...s,
@@ -295,6 +333,7 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
       });
       delete editingOriginalsRef.current[scenarioId];
       newlyCreatedIdsRef.current.delete(scenarioId);
+      setActiveNewScenarioId((prev) => (prev === scenarioId ? null : prev));
       setCancelConfirmId(null);
 
       if (onSaveScenario) {
@@ -360,7 +399,7 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
               </span>
             )}
           </div>
-          {!isMinimalView && (
+          {!isMinimalView && showExplanations && (
             <p className="text-[11px] text-app-secondary mt-0.5">
               Pre-define strategic execution rules, grade setups, track validity, and log executions cleanly.
             </p>
@@ -734,11 +773,16 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
                         <StrategySelector
                           userId={userId}
                           strategyId={scenario.strategyId}
+                          retailStrategyId={scenario.retailStrategyId}
+                          strategySourceType={scenario.strategySourceType}
                           strategy={scenario.strategy}
                           strategySnapshot={scenario.strategySnapshot}
-                          onChange={({ strategyId, strategy, strategySnapshot }) =>
+                          retailStrategies={retailStrategies}
+                          onChange={({ strategyId, retailStrategyId, strategySourceType, strategy, strategySnapshot }) =>
                             handleUpdateDraftOrScenario(parentScenario.id, {
                               strategyId,
+                              retailStrategyId,
+                              strategySourceType,
                               strategy,
                               strategySnapshot: strategySnapshot ? deepClone(strategySnapshot) : undefined,
                             })
@@ -933,11 +977,16 @@ export const PlannedScenariosSection: React.FC<PlannedScenariosSectionProps> = (
                             <StrategySelector
                               userId={userId}
                               strategyId={scenario.strategyId}
+                              retailStrategyId={scenario.retailStrategyId}
+                              strategySourceType={scenario.strategySourceType}
                               strategy={scenario.strategy}
                               strategySnapshot={scenario.strategySnapshot}
-                              onChange={({ strategyId, strategy, strategySnapshot }) =>
+                              retailStrategies={retailStrategies}
+                              onChange={({ strategyId, retailStrategyId, strategySourceType, strategy, strategySnapshot }) =>
                                 handleUpdateDraftOrScenario(parentScenario.id, {
                                   strategyId,
+                                  retailStrategyId,
+                                  strategySourceType,
                                   strategy,
                                   strategySnapshot: strategySnapshot ? deepClone(strategySnapshot) : undefined,
                                 })

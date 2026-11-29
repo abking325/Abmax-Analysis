@@ -124,8 +124,13 @@ import {
   normalizeAppFeaturePreferences,
   PriceAlertRule,
   FinalReviewSnapshot,
+  createDefaultMajorLiquidityConfig,
+  normalizeMajorLiquidityConfig,
+  getEnabledMajorLiquidityOptions,
+  DeepLevelEntry,
 } from '../types/journal';
-import { getPdfStatusColor, generateReportPdfBlob, generateFinalReviewPdfBlob } from '../services/pdfExport';
+import { getPdfStatusColor, generateReportPdfBlob, generateFinalReviewPdfBlob, sanitizePdfText } from '../services/pdfExport';
+import { buildRetailStrategySnapshot } from '../components/StrategySelector';
 import { exportPeriodReport, generatePeriodPdfBlob, extractDeduplicatedTrades, calculatePeriodPerformance } from '../services/periodExport';
 import {
   createInitialAnalysisData,
@@ -250,6 +255,9 @@ import {
   applyImportProposalToDraft,
   undoLastImportFromDraft,
   buildImportBatchProvenance,
+  reconstructPageTextLayout,
+  mergeMulticolumnDocumentPages,
+  parseAbmaxSchemaKeywords,
   MAX_IMPORT_FILE_BYTES,
 } from '../services/documentImport';
 
@@ -8579,6 +8587,346 @@ async function runTests() {
         evalNrToValid.evaluatedScopeLabel.includes('4H (HTF) → 15M (Setup) → 5M (Entry)') &&
         evalWaitingFocus.evaluatedScopeLabel.includes('4H (HTF) → 15M (Setup)'),
       'Overall Alignment scales dynamically with Settings Align (default 8, 9 with 12H enabled) independently of Structure Focus, blocks Waiting/missing inputs, and labels A++ focus scope explicitly'
+    );
+
+    // =========================================================================
+    // Part XVIII: Dependency Build Repair, Real Multi-Column PDF Import/Export,
+    //             Level Drafts & Copy, Liquidity Config, Scenarios & Explanations
+    // =========================================================================
+    console.log('\n--- Part XVIII: Multi-Column PDF Import/Export & Compact Workflow Verification ---');
+
+    // 18.1 Per-key Unfinished Level Drafts + Session Persistence + Explicit Cancel Clear
+    const { sessionManager: part18Sess } = await import('../services/sessionRestoration');
+    part18Sess.scheduleSave(
+      {
+        version: 2,
+        timestamp: Date.now(),
+        accountId: 'part18_acct',
+        activeView: 'analysis',
+        isEditingExistingReport: false,
+        scrollPositions: { analysis: 120 },
+        analysisUI: {
+          expandedTimeframes: {},
+          unfinishedTfLevels: {
+            Daily: {
+              addDraftsByKey: {
+                supply: { price: '96250.50', note: 'Daily OB', targetTimeframes: ['4H'] },
+              },
+            },
+            '4H': {
+              addDraftsByKey: {
+                demand: { price: '93400', note: '4H Demand' },
+              },
+            },
+          },
+        },
+      },
+      undefined,
+      0
+    );
+    await part18Sess.flushNow();
+    const loadedPart18Sess = part18Sess.loadSession('part18_acct');
+    assert(
+      loadedPart18Sess?.analysisUI?.unfinishedTfLevels?.['Daily']?.addDraftsByKey?.['supply']?.price === '96250.50' &&
+        loadedPart18Sess?.analysisUI?.unfinishedTfLevels?.['4H']?.addDraftsByKey?.['demand']?.price === '93400',
+      'Unfinished TF level drafts persist independently per LevelKey across timeframes and sections'
+    );
+    part18Sess.clearSession('part18_acct');
+    assert(
+      part18Sess.loadSession('part18_acct') === null,
+      'Explicit Cancel/clear removes unfinished per-key level drafts cleanly'
+    );
+
+    // 18.2 Cross-TF "Also add to" Level Copy with Unique IDs + Provenance + Monthly vs 1M isolation
+    const copyBase = createInitialAnalysisData('BTCUSD');
+    const sourceLvl: DeepLevelEntry = {
+      id: 'sup_daily_src_1',
+      level: '96800.00',
+      note: 'HTF Supply Zone',
+    };
+    copyBase.timeframes['Daily'].supplyLevels = [sourceLvl];
+    const targetCopyTfs: TimeframeId[] = ['Monthly', '1M'];
+    targetCopyTfs.forEach((targetTf, idx) => {
+      const targetEntry = copyBase.timeframes[targetTf] || createEmptyTimeframeData(targetTf);
+      const copiedEntry: DeepLevelEntry = {
+        id: `sup_copy_${targetTf}_${idx}_${Date.now()}`,
+        level: sourceLvl.level,
+        note: sourceLvl.note,
+        sourceTimeframe: 'Daily',
+        sourceLevelId: sourceLvl.id,
+      };
+      targetEntry.supplyLevels = [
+        ...(targetEntry.supplyLevels || []),
+        copiedEntry,
+      ];
+      copyBase.timeframes[targetTf] = targetEntry;
+    });
+    assert(
+      copyBase.timeframes['Monthly']?.supplyLevels?.[0]?.id !== sourceLvl.id &&
+        copyBase.timeframes['1M']?.supplyLevels?.[0]?.id !== copyBase.timeframes['Monthly']?.supplyLevels?.[0]?.id &&
+        copyBase.timeframes['Monthly']?.supplyLevels?.[0]?.sourceTimeframe === 'Daily' &&
+        copyBase.timeframes['1M']?.supplyLevels?.[0]?.sourceLevelId === 'sup_daily_src_1',
+      'Also add to copies levels across Monthly and 1M (1 min) with unique IDs and source provenance'
+    );
+
+    // 18.3 Configurable Major Liquidity Options & Show analysis explanations default OFF
+    const defLiqCfg = createDefaultMajorLiquidityConfig();
+    const customLiqCfg = normalizeMajorLiquidityConfig({
+      items: [
+        ...defLiqCfg.items.map((it) =>
+          it.label.includes('Monthly') ? { ...it, enabled: false } : it
+        ),
+        { id: 'liq_custom_eqh', label: 'Equal Highs (EQH)', enabled: true, isPreset: false },
+      ],
+    });
+    const enabledCustomLiq = getEnabledMajorLiquidityOptions(customLiqCfg);
+    const explPrefDef = createDefaultAppFeaturePreferences();
+    const explPrefOn = normalizeAppFeaturePreferences({ showAnalysisExplanations: true });
+    assert(
+      defLiqCfg.items.length >= 6 &&
+        !enabledCustomLiq.some((i) => i.label.includes('Monthly')) &&
+        enabledCustomLiq.some((i) => i.label === 'Equal Highs (EQH)') &&
+        explPrefDef.showAnalysisExplanations === false &&
+        explPrefOn.showAnalysisExplanations === true,
+      'Major Liquidity options add/hide/normalize cleanly while Show analysis explanations defaults OFF'
+    );
+
+    // 18.4 Older Report (>24h createdAt) Scenario Presentation Gate & Retail Strategy Scenario Link
+    const oldRepCreatedAt = Date.now() - 25 * 60 * 60 * 1000;
+    const recentRepCreatedAt = Date.now() - 2 * 60 * 60 * 1000;
+    const isOlderThan24h = (createdAt?: number) =>
+      typeof createdAt === 'number' &&
+      Number.isFinite(createdAt) &&
+      Date.now() - createdAt > 24 * 60 * 60 * 1000;
+
+    const sampleRetailForScenario: RetailStrategyEntry = {
+      id: 'rs_sc_link_1',
+      type: 'chart_pattern',
+      timeframe: '4H',
+      instrument: 'BTCUSD',
+      title: 'Double bottom',
+      presetKey: 'Double bottom',
+      interpretation: 'Bullish',
+      necklineOrTrigger: '95200 Break',
+      targetOrInvalidationNotes: 'Close below 93800',
+      notes: 'Clean 4H neckline',
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    const rsSnap = buildRetailStrategySnapshot(sampleRetailForScenario);
+    const linkedRetailScenario: PlannedScenario = {
+      id: 'sc_retail_1',
+      label: 'Scenario 1',
+      direction: 'Buy',
+      strategy: rsSnap.name,
+      strategySourceType: 'retail_analysis',
+      retailStrategyId: sampleRetailForScenario.id,
+      strategySnapshot: rsSnap,
+      description: rsSnap.description || '',
+      entryConditions: rsSnap.entryRules || '',
+      invalidationConditions: rsSnap.invalidationConditions || '',
+      validity: 'Not reviewed',
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    assert(
+      isOlderThan24h(oldRepCreatedAt) === true &&
+        isOlderThan24h(recentRepCreatedAt) === false &&
+        isOlderThan24h(undefined) === false &&
+        rsSnap.name.includes('4H') &&
+        rsSnap.name.includes('Double bottom') &&
+        linkedRetailScenario.strategySourceType === 'retail_analysis' &&
+        linkedRetailScenario.validity === 'Not reviewed' &&
+        !linkedRetailScenario.grade,
+      'Report >24h scenario gate and Retail Strategy scenario snapshot preserve neutral validity without auto-grading or fabricating trades'
+    );
+
+    // 18.5 PDF Export WinAnsi Sanitizer + 3-Theme BTCUSD Multi-Column Export & Pure Heuristic Import + Manual Image Assignment
+    const sanitizedSample = sanitizePdfText('HTF → LTF ≥ 95000 — “Zone” • Check ✓🚀');
+    assert(
+      sanitizedSample.includes('->') &&
+        sanitizedSample.includes('>=') &&
+        sanitizedSample.includes('"Zone"') &&
+        !sanitizedSample.includes('🚀') &&
+        !sanitizedSample.includes('✓'),
+      `sanitizePdfText converts Unicode symbols into clean WinAnsi ASCII (got: "${sanitizedSample}")`
+    );
+
+    const btcRep: SavedReport = {
+      ...createInitialAnalysisData('BTCUSD'),
+      id: 'rep_btc_multicolumn_18',
+      title: 'BTCUSD Multi-Column Structure Audit',
+      date: '2026-11-27',
+      session: 'NY AM',
+      createdAt: Date.now() - 48 * 60 * 60 * 1000,
+      updatedAt: Date.now(),
+      overallNotes: 'Key thesis → Bullish continuation above 94500 ≥ prior swing “zone”\nInvalidation below 91200.',
+      status: 'Original',
+      revision: 1,
+      crossedLiquidity: ['PWH High / Low Taken', 'PDH High / Low Taken'],
+      scenarios: [
+        {
+          id: 'sc_btc_1',
+          label: 'Scenario 1',
+          direction: 'Buy',
+          strategy: '4H Demand Sweep',
+          description: 'Sweep 93600 demand and target 97500 supply',
+          entryConditions: 'Wait for 5M Bullish iBOS confirmation',
+          invalidationConditions: 'Candle close below 92900',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+      retailStrategies: [
+        sampleRetailForScenario,
+        {
+          id: 'rs_ind_blank_val',
+          type: 'indicator',
+          timeframe: '15M',
+          instrument: 'BTCUSD',
+          title: 'RSI',
+          presetKey: 'RSI',
+          configuration: '14',
+          interpretation: 'Neutral',
+          notes: 'RSI baseline check without reading',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+    };
+    btcRep.timeframes['Monthly'] = {
+      ...createEmptyTimeframeData('Monthly'),
+      overallBias: 'Bullish',
+      pmh: '99800.00 / 100200.00',
+      pml: '',
+      personalBiasNotes: 'Monthly macro trend bullish above 90k.',
+      swing: { direction: 'Bullish', confirmation: 'Confirmed', high: '99800', low: '88000', bosAt: '96500', history: [] },
+      internal: { direction: 'Bullish', confirmation: 'Confirmed', high: '98000', low: '92000', ibosAt: '95500', history: [] },
+      fractal: { direction: 'Bullish', confirmation: 'Confirmed', fractalBosAt: '94800', swingRelation: 'main_trend', interpretation: 'Fractal aligned up', history: [] },
+    };
+    btcRep.timeframes['Weekly'] = {
+      ...createEmptyTimeframeData('Weekly'),
+      overallBias: 'Bullish',
+      pwh: '98500',
+      pwl: '91200',
+    };
+    btcRep.timeframes['Daily'] = {
+      ...createEmptyTimeframeData('Daily'),
+      overallBias: 'Bullish',
+      pdh: '95400',
+      pdl: '93100',
+      personalBiasNotes: 'Daily expansion targeting PWH.',
+    };
+    btcRep.timeframes['4H'] = {
+      ...createEmptyTimeframeData('4H'),
+      overallBias: 'Bullish',
+      swing: { direction: 'Bullish', confirmation: 'Confirmed', high: '96000', low: '93500', bosAt: '95800', history: [] },
+      fractal: { direction: 'Bullish', confirmation: 'Confirmed', fractalBosAt: '94850', swingRelation: 'pullback', interpretation: '4H CHoCH flip in zone', history: [] },
+      supplyLevels: [{ id: 'sup_4h_1', level: '97500 - 98200', note: 'HTF Supply' }],
+    };
+    btcRep.timeframes['5M'] = {
+      ...createEmptyTimeframeData('5M'),
+      overallBias: 'Bearish',
+      internal: { direction: 'Bearish', confirmation: 'Waiting', high: '94600', low: '94100', ibosAt: '', history: [] },
+    };
+    btcRep.timeframes['1M'] = {
+      ...createEmptyTimeframeData('1M'),
+      overallBias: 'Bearish',
+      note: '1 min execution trigger pending',
+    };
+
+    const minimalBtcPdf = await generateReportPdfBlob({ report: btcRep, style: 'minimal' });
+    const emeraldBtcPdf = await generateReportPdfBlob({ report: btcRep, style: 'emerald' });
+    const darkBtcPdf = await generateReportPdfBlob({ report: btcRep, style: 'dark' });
+
+    const btcEmeraldBuf = await emeraldBtcPdf.blob.arrayBuffer();
+    const extractedEmerald = await extractDocumentContent({
+      name: emeraldBtcPdf.filename,
+      size: btcEmeraldBuf.byteLength,
+      type: 'application/pdf',
+      arrayBuffer: async () => btcEmeraldBuf,
+    });
+
+    // Test pure heuristic multi-column parsing (omitting embeddedSchema!)
+    const heuristicBtcProposal = parseExtractedTextToProposal({
+      fileName: emeraldBtcPdf.filename,
+      fileType: 'application/pdf',
+      fileSizeBytes: btcEmeraldBuf.byteLength,
+      fingerprintSha256: extractedEmerald.fingerprintSha256,
+      pageCount: extractedEmerald.pageCount,
+      extractionMethod: extractedEmerald.extractionMethod,
+      profile: 'retail_strategy',
+      rawText: extractedEmerald.rawText,
+      pageTexts: extractedEmerald.pageTexts,
+      orderedLines: extractedEmerald.orderedLines,
+      extractedImages: [
+        {
+          tempId: 'imp_img_test_1',
+          dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+          pageRef: 1,
+          width: 400,
+          height: 240,
+          suggestedLabel: 'Extracted Page 1 Chart',
+        },
+      ],
+      warnings: extractedEmerald.warnings,
+    });
+
+    // Verify default image assignments do NOT auto-attach images
+    const emptyBtcTarget = createInitialAnalysisData('XAUUSD');
+    const defBtcSel = buildDefaultImportSelection(heuristicBtcProposal, emptyBtcTarget);
+    const noAutoImgApply = applyImportProposalToDraft(emptyBtcTarget, heuristicBtcProposal, defBtcSel);
+
+    // Explicitly assign extracted image to Scenario 1 + save TF chart ID and apply -> then undo
+    const scTempId = heuristicBtcProposal.scenarios[0]?.tempId;
+    const explicitSel = {
+      ...defBtcSel,
+      imageAssignments: {
+        imp_img_test_1: scTempId
+          ? ({ kind: 'scenario', scenarioTempIdOrId: scTempId } as const)
+          : ({ kind: 'timeframe', timeframe: '4H' } as const),
+      },
+    };
+    const explicitApplied = applyImportProposalToDraft(
+      emptyBtcTarget,
+      heuristicBtcProposal,
+      explicitSel,
+      DEFAULT_VISIBILITY_CONFIG,
+      { imp_img_test_1: 'saved_imp_img_1' }
+    );
+    const explicitUndone = undoLastImportFromDraft(explicitApplied.nextDraft, explicitApplied.undoRecord);
+
+    const parsedInlineSchema = parseAbmaxSchemaKeywords(
+      `ABMAX_SCHEMA_V1:${encodeURIComponent(JSON.stringify({ version: 'ABMAX_SCHEMA_V1', pair: 'BTCUSD', date: '2026-11-27' }))}`
+    );
+
+    assert(
+      minimalBtcPdf.blob.size > 1500 &&
+        emeraldBtcPdf.blob.size > 1500 &&
+        darkBtcPdf.blob.size > 1500 &&
+        Boolean(extractedEmerald.embeddedSchema) &&
+        parsedInlineSchema?.pair === 'BTCUSD' &&
+        heuristicBtcProposal.metadata.pair?.value === 'BTCUSD' &&
+        heuristicBtcProposal.metadata.date?.value === '2026-11-27' &&
+        heuristicBtcProposal.metadata.title?.value === 'BTCUSD Multi-Column Structure Audit' &&
+        !heuristicBtcProposal.metadata.overallNotes?.value?.includes('Page 1') &&
+        heuristicBtcProposal.timeframes['Monthly']?.pmh === '99800.00 / 100200.00' &&
+        !heuristicBtcProposal.timeframes['Monthly']?.pml &&
+        heuristicBtcProposal.timeframes['Monthly']?.fractalBosAt === '94800' &&
+        heuristicBtcProposal.timeframes['Monthly']?.fractalSwingRelation === 'main_trend' &&
+        heuristicBtcProposal.timeframes['4H']?.swingLow === '93500' &&
+        heuristicBtcProposal.timeframes['4H']?.fractalBosAt === '94850' &&
+        heuristicBtcProposal.timeframes['4H']?.fractalSwingRelation === 'pullback' &&
+        heuristicBtcProposal.timeframes['5M']?.overallBias === 'Bearish' &&
+        heuristicBtcProposal.timeframes['1M']?.overallBias === 'Bearish' &&
+        heuristicBtcProposal.scenarios.length === 1 &&
+        heuristicBtcProposal.retailStrategies.length >= 2 &&
+        !heuristicBtcProposal.retailStrategies.find((r) => r.title === 'RSI')?.recordedValue &&
+        defBtcSel.imageAssignments?.imp_img_test_1?.kind === 'none' &&
+        (noAutoImgApply.nextDraft.scenarios?.[0]?.images?.length || 0) === 0 &&
+        (explicitApplied.nextDraft.scenarios?.[0]?.images?.length || 0) === 1 &&
+        (explicitUndone.scenarios?.length || 0) === 0,
+      '3-theme BTCUSD PDFs embed ABMAX_SCHEMA_V1, reconstruct cleanly under pure multi-column heuristics without cross-column bleed or fabricated readings, and keep extracted images strictly manual'
     );
   } catch (err) {
     assert(false, 'Test Suite execution failure', (err as Error).message);

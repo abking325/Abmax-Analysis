@@ -35,6 +35,7 @@ import {
   Compass,
   Sparkles,
   BookMarked,
+  Pencil,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useOptionalMonitoring } from '../context/MonitoringContext';
@@ -47,6 +48,7 @@ import {
   createDefaultAlignmentTimeframesMap,
   createDefaultAppFeaturePreferences,
   createDefaultDailyDisciplineGoalsConfig,
+  createDefaultMajorLiquidityConfig,
   createDefaultPerTimeframeFields,
   DEFAULT_DEEP_FIELDS_VISIBILITY,
   DEFAULT_INSTRUMENTS_CONFIG,
@@ -65,6 +67,7 @@ import {
   LiveDisplayView,
   normalizeInstrumentsConfig,
   normalizeJournalVisibilityConfig,
+  normalizeMajorLiquidityConfig,
   normalizePerformanceVisibilityConfig,
   normalizeReportVisibilityConfig,
   normalizeWorkspaceVisibilityConfig,
@@ -213,6 +216,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newNameInput, setNewNameInput] = useState('');
   const [newCategoryInput, setNewCategoryInput] = useState<InstrumentCategory>('Forex');
   const [instrumentError, setInstrumentError] = useState<string | null>(null);
+  const [newLiqOptionInput, setNewLiqOptionInput] = useState('');
+  const [liqOptionError, setLiqOptionError] = useState<string | null>(null);
+  const [editingLiqOptionId, setEditingLiqOptionId] = useState<string | null>(null);
+  const [editingLiqOptionLabel, setEditingLiqOptionLabel] = useState('');
   const [copiedBase64, setCopiedBase64] = useState(false);
   const [isAutoSyncEnabled, setIsAutoSyncEnabled] = useState<boolean>(() => {
     return typeof localStorage !== 'undefined' ? localStorage.getItem('abmax_auto_sync_disabled') !== 'true' : true;
@@ -1453,6 +1460,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           'enableAlignmentNotifications',
                           'showStructureFocus',
                           'openStructureFocusByDefault',
+                          'showAnalysisExplanations',
                         ])
                       }
                       className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-app-secondary hover:text-app-main bg-app-field border border-app rounded cursor-pointer"
@@ -1589,6 +1597,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onChange={(e) =>
                         monitoring?.updateFeaturePreferences({
                           openStructureFocusByDefault: e.target.checked,
+                        })
+                      }
+                      className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
+                    />
+                  </label>
+
+                  <label className="flex items-start justify-between gap-3 p-2.5 rounded-md bg-app-main border border-app cursor-pointer">
+                    <div>
+                      <div className="text-xs font-semibold text-app-main">
+                        Show analysis explanations{' '}
+                        <span className="text-[10px] font-normal text-app-secondary">(UI-only · Default OFF)</span>
+                      </div>
+                      <div className="text-[11px] text-app-secondary">
+                        Display helper explanations inside Deep Analysis, Opening Candle, Liquidity, Retail Strategy, and Scenarios. Labels, warnings, confirmations, and scope text remain visible when off.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="toggle-show-analysis-explanations"
+                      checked={Boolean(featurePrefs.showAnalysisExplanations)}
+                      onChange={(e) =>
+                        monitoring?.updateFeaturePreferences({
+                          showAnalysisExplanations: e.target.checked,
                         })
                       }
                       className="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer"
@@ -2551,6 +2582,235 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       })}
                     </div>
                   </section>
+
+                  {/* Group 4: MAJOR LIQUIDITY CHECKLIST OPTIONS */}
+                  {(() => {
+                    const liqCfg = normalizeMajorLiquidityConfig(featurePrefs.majorLiquidityConfig);
+                    const saveLiqItems = (items: typeof liqCfg.items) => {
+                      monitoring?.updateFeaturePreferences({
+                        majorLiquidityConfig: normalizeMajorLiquidityConfig({
+                          items,
+                          updatedAt: Date.now(),
+                        }),
+                      });
+                    };
+                    const handleAddCustomLiq = () => {
+                      const clean = newLiqOptionInput.trim().slice(0, 60);
+                      if (!clean) {
+                        setLiqOptionError('Enter a checklist label (e.g. Tokyo High, Asia Mid).');
+                        return;
+                      }
+                      if (liqCfg.items.some((it) => it.label.toLowerCase() === clean.toLowerCase())) {
+                        setLiqOptionError(`"${clean}" already exists.`);
+                        return;
+                      }
+                      setLiqOptionError(null);
+                      const newItem = {
+                        id: `liq_opt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                        label: clean,
+                        enabled: true,
+                        isPreset: false,
+                      };
+                      saveLiqItems([...liqCfg.items, newItem]);
+                      setNewLiqOptionInput('');
+                    };
+                    const handleCommitRename = (id: string) => {
+                      const clean = editingLiqOptionLabel.trim().slice(0, 60);
+                      if (!clean) {
+                        setLiqOptionError('Label cannot be blank.');
+                        return;
+                      }
+                      if (
+                        liqCfg.items.some(
+                          (it) => it.id !== id && it.label.toLowerCase() === clean.toLowerCase()
+                        )
+                      ) {
+                        setLiqOptionError(`"${clean}" already exists.`);
+                        return;
+                      }
+                      setLiqOptionError(null);
+                      saveLiqItems(
+                        liqCfg.items.map((it) => (it.id === id ? { ...it, label: clean } : it))
+                      );
+                      setEditingLiqOptionId(null);
+                      setEditingLiqOptionLabel('');
+                    };
+                    return (
+                      <section
+                        data-testid="major-liquidity-options-settings"
+                        className="p-3 rounded-lg border border-app bg-app-secondary/40 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[11px] font-bold uppercase tracking-wider text-app-main">
+                              Major Liquidity Checklist Options
+                            </div>
+                            <p className="text-[11px] text-app-secondary">
+                              Show, hide, rename, or add custom liquidity checklist items. Saved reports retain historical checked items safely.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLiqOptionError(null);
+                              setEditingLiqOptionId(null);
+                              monitoring?.updateFeaturePreferences({
+                                majorLiquidityConfig: createDefaultMajorLiquidityConfig(),
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium text-app-secondary hover:text-app-main bg-app-field border border-app rounded cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Restore Defaults</span>
+                          </button>
+                        </div>
+
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="New major liquidity option"
+                            value={newLiqOptionInput}
+                            onChange={(e) => {
+                              setNewLiqOptionInput(e.target.value);
+                              if (liqOptionError) setLiqOptionError(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleAddCustomLiq();
+                              }
+                            }}
+                            placeholder="Add custom option (e.g., Tokyo High, Asia Mid)"
+                            className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-app-main border border-app text-xs text-app-main"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleAddCustomLiq}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-emerald-theme bg-emerald-theme-hover text-white text-xs font-semibold cursor-pointer shrink-0"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Add Option</span>
+                          </button>
+                        </div>
+
+                        {liqOptionError && (
+                          <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                            {liqOptionError}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+                          {liqCfg.items.map((item) => {
+                            const isEditing = editingLiqOptionId === item.id;
+                            return (
+                              <div
+                                key={item.id}
+                                className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded border text-xs ${
+                                  item.enabled
+                                    ? 'bg-app-main border-app text-app-main'
+                                    : 'bg-app-field/50 border-app text-app-secondary opacity-75'
+                                }`}
+                              >
+                                {isEditing ? (
+                                  <div className="flex items-center gap-1 flex-1 min-w-0">
+                                    <input
+                                      type="text"
+                                      aria-label={`Rename ${item.label}`}
+                                      value={editingLiqOptionLabel}
+                                      onChange={(e) => setEditingLiqOptionLabel(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          handleCommitRename(item.id);
+                                        } else if (e.key === 'Escape') {
+                                          e.preventDefault();
+                                          setEditingLiqOptionId(null);
+                                        }
+                                      }}
+                                      className="flex-1 min-w-0 px-1.5 py-0.5 rounded bg-app-field border border-emerald-500 text-xs text-app-main"
+                                      autoFocus
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCommitRename(item.id)}
+                                      aria-label="Save option label"
+                                      className="p-1 text-emerald-theme hover:bg-app-field rounded cursor-pointer"
+                                    >
+                                      <Check className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingLiqOptionId(null)}
+                                      aria-label="Cancel rename"
+                                      className="p-1 text-app-secondary hover:text-app-main rounded cursor-pointer"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <label className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={item.enabled}
+                                        onChange={() =>
+                                          saveLiqItems(
+                                            liqCfg.items.map((it) =>
+                                              it.id === item.id
+                                                ? { ...it, enabled: !it.enabled }
+                                                : it
+                                            )
+                                          )
+                                        }
+                                        className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer shrink-0"
+                                      />
+                                      <span
+                                        className={`truncate ${
+                                          item.enabled ? 'text-app-main font-medium' : 'line-through text-app-secondary'
+                                        }`}
+                                      >
+                                        {item.label}
+                                      </span>
+                                    </label>
+                                    <div className="flex items-center gap-0.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        aria-label={`Rename ${item.label}`}
+                                        onClick={() => {
+                                          setEditingLiqOptionId(item.id);
+                                          setEditingLiqOptionLabel(item.label);
+                                          setLiqOptionError(null);
+                                        }}
+                                        className="p-1 text-app-secondary hover:text-app-main rounded cursor-pointer"
+                                        title="Rename"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                      </button>
+                                      {!item.isPreset && (
+                                        <button
+                                          type="button"
+                                          aria-label={`Remove ${item.label}`}
+                                          onClick={() =>
+                                            saveLiqItems(
+                                              liqCfg.items.filter((it) => it.id !== item.id)
+                                            )
+                                          }
+                                          className="p-1 text-app-secondary hover:text-rose-600 rounded cursor-pointer"
+                                          title="Remove custom option"
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    );
+                  })()}
 
                   {/* Apply / Restore Controls */}
                   <div className="pt-3 border-t border-app space-y-2">

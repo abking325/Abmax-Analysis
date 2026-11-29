@@ -126,6 +126,176 @@ const TIMEFRAME_DISPLAY_NAMES: Record<string, string> = {
 };
 
 /**
+ * Normalizes non-WinAnsi Unicode glyphs (arrows, math symbols, curly quotes, unsupported symbols)
+ * so jsPDF's built-in Helvetica font never renders corrupted characters across Minimal, Emerald, or Dark themes.
+ * Keeps valid Windows-1252 punctuation like bullet (•), middle dot (·), en-dash (–), and em-dash (—).
+ */
+export function sanitizePdfText(input: string | undefined | null): string {
+  if (input === undefined || input === null) return '';
+  let out = String(input)
+    .replace(/\u2192|\u279C|\u2794|\u21D2/g, '->')
+    .replace(/\u2190|\u21D0/g, '<-')
+    .replace(/\u2194|\u21D4/g, '<->')
+    .replace(/\u2191/g, '(up)')
+    .replace(/\u2193/g, '(down)')
+    .replace(/\u2265/g, '>=')
+    .replace(/\u2264/g, '<=')
+    .replace(/\u2260/g, '!=')
+    .replace(/\u2248/g, '~=')
+    .replace(/[\u2713\u2714]/g, '[ok]')
+    .replace(/[\u2717\u2718\u2715]/g, '[x]')
+    .replace(/\u26A0/g, '[!]')
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\u2026/g, '...')
+    .replace(/\u00A0/g, ' ');
+
+  // Valid Windows-1252 printable chars above U+00FF (includes • U+2022, – U+2013, — U+2014, ™ U+2122, etc.)
+  const WIN1252_EXTRA = new Set([
+    0x20ac, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0x017d, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122,
+    0x0161, 0x203a, 0x0153, 0x017e, 0x0178,
+  ]);
+
+  let cleaned = '';
+  for (const ch of out) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (
+      cp === 0x09 ||
+      cp === 0x0a ||
+      cp === 0x0d ||
+      (cp >= 0x20 && cp <= 0x7e) ||
+      (cp >= 0xa0 && cp <= 0xff) ||
+      WIN1252_EXTRA.has(cp)
+    ) {
+      cleaned += ch;
+    } else if (cp > 0xff) {
+      cleaned += ' ';
+    }
+  }
+  return cleaned;
+}
+
+function installPdfTextSanitizer(doc: jsPDF): void {
+  const sanitizeArg = (text: any): any => {
+    if (typeof text === 'string') return sanitizePdfText(text);
+    if (Array.isArray(text)) return text.map((t) => (typeof t === 'string' ? sanitizePdfText(t) : t));
+    return text;
+  };
+  const origText = doc.text.bind(doc);
+  const origSplit = doc.splitTextToSize.bind(doc);
+  const origWidth = doc.getTextWidth.bind(doc);
+
+  (doc as any).text = (text: any, x: number, y: number, options?: any, transform?: any) =>
+    origText(sanitizeArg(text), x, y, options, transform);
+  (doc as any).splitTextToSize = (text: string, maxLen: number, options?: any) =>
+    origSplit(sanitizePdfText(text), maxLen, options);
+  (doc as any).getTextWidth = (text: string) => origWidth(sanitizePdfText(text));
+}
+
+function buildSanitizedPdfSchemaKeywords(report: SavedReport): string {
+  try {
+    const cleanTimeframes: Record<string, any> = {};
+    for (const tf of ALL_TIMEFRAME_ORDER) {
+      const d = report.timeframes?.[tf];
+      if (!d || !isTimeframeDataPopulated(d)) continue;
+      cleanTimeframes[tf] = {
+        overallBias: d.overallBias || '',
+        biasSpecific: d.biasSpecific || '',
+        personalBiasNotes: d.personalBiasNotes || '',
+        priceLocation: d.priceLocation
+          ? { location: d.priceLocation.location || '', levelRange: d.priceLocation.levelRange || '' }
+          : undefined,
+        pmh: d.pmh || '',
+        pml: d.pml || '',
+        pwh: d.pwh || '',
+        pwl: d.pwl || '',
+        pdh: d.pdh || '',
+        pdl: d.pdl || '',
+        swing: d.swing
+          ? {
+              direction: d.swing.direction || '',
+              confirmation: d.swing.confirmation || '',
+              high: d.swing.high || '',
+              low: d.swing.low || '',
+              bosAt: d.swing.bosAt || '',
+            }
+          : undefined,
+        internal: d.internal
+          ? {
+              direction: d.internal.direction || '',
+              confirmation: d.internal.confirmation || '',
+              high: d.internal.high || '',
+              low: d.internal.low || '',
+              ibosAt: d.internal.ibosAt || '',
+            }
+          : undefined,
+        fractal: d.fractal
+          ? {
+              direction: d.fractal.direction || '',
+              confirmation: d.fractal.confirmation || '',
+              fractalBosAt: d.fractal.fractalBosAt || '',
+              swingRelation: d.fractal.swingRelation || undefined,
+              interpretation: d.fractal.interpretation || '',
+            }
+          : undefined,
+        supplyLevels: (d.supplyLevels || []).map((l) => ({ level: l.level, note: l.note })),
+        demandLevels: (d.demandLevels || []).map((l) => ({ level: l.level, note: l.note })),
+        supportLevels: (d.supportLevels || []).map((l) => ({ level: l.level, note: l.note })),
+        resistanceLevels: (d.resistanceLevels || []).map((l) => ({ level: l.level, note: l.note })),
+        liquidityLevels: (d.liquidityLevels || []).map((l) => ({ level: l.level, note: l.note })),
+        note: d.note || '',
+      };
+    }
+
+    const payload = {
+      version: 'ABMAX_SCHEMA_V1',
+      pair: report.pair,
+      date: report.date,
+      session: report.session,
+      time: report.time || '',
+      timezone: report.timezone || '',
+      analysisTiming: report.analysisTiming || 'On time',
+      title: report.title || '',
+      overallNotes: report.overallNotes || '',
+      crossedLiquidity: report.crossedLiquidity || [],
+      majorLiquidityWatchlist: report.majorLiquidityWatchlist || '',
+      openingCandles: (report.openingCandles || []).map((oc) => ({
+        session: oc.session,
+        level: oc.level,
+      })),
+      timeframes: cleanTimeframes,
+      scenarios: (report.scenarios || []).map((sc) => ({
+        label: sc.label || '',
+        direction: sc.direction || '',
+        grade: sc.grade || '',
+        strategy: sc.strategy || sc.strategySnapshot?.name || '',
+        description: sc.description || '',
+        entryConditions: sc.entryConditions || '',
+        invalidationConditions: sc.invalidationConditions || '',
+      })),
+      retailStrategies: (report.retailStrategies || []).map((rs) => ({
+        type: rs.type,
+        presetKey: rs.presetKey,
+        title: rs.title,
+        timeframe: rs.timeframe,
+        interpretation: rs.interpretation || '',
+        configuration: rs.configuration || '',
+        recordedValue: rs.recordedValue || '',
+        signalOrCondition: rs.signalOrCondition || '',
+        necklineOrTrigger: rs.necklineOrTrigger || '',
+        keyZoneOrBoundary: rs.keyZoneOrBoundary || '',
+        breakoutStatus: rs.breakoutStatus || '',
+        notes: rs.notes || '',
+      })),
+    };
+    return `ABMAX_SCHEMA_V1:${encodeURIComponent(JSON.stringify(payload))}`;
+  } catch {
+    return 'ABMAX Analysis';
+  }
+}
+
+/**
  * Resolves accessible, high-contrast status colors across Minimal, Emerald, and Dark Trading Desk.
  * Bullish/Buy/Win: Emerald Green
  * Bearish/Sell/Loss: Crimson/Coral Red
@@ -380,6 +550,12 @@ export async function generateReportPdfBlob({
     orientation: 'portrait',
     unit: 'mm',
     format: 'a4',
+  });
+  installPdfTextSanitizer(doc);
+  doc.setProperties({
+    title: sanitizePdfText(report.title?.trim() || `${report.pair} Analysis Report (${report.date})`),
+    subject: sanitizePdfText(`ABMAX ${report.pair} ${report.date} ${report.session}`),
+    keywords: buildSanitizedPdfSchemaKeywords(report),
   });
 
   const pageWidth = 210;
@@ -991,12 +1167,43 @@ export async function generateReportPdfBlob({
       }
     };
 
-    for (const item of items) {
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      const nextItem = items[idx + 1];
+
       if (item.type === 'heading') {
-        ensureColSpace(10);
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(8.5);
 
+        let headingHeight = 4.5;
+        let splitModeLines: string[] | null = null;
+        if (item.text.includes(' | ')) {
+          const [labelPart, statusPart] = item.text.split(' | ');
+          const prefix = `${labelPart} | `;
+          const labelWidth = doc.getTextWidth(prefix) * 1.1 + 1.2;
+          const statusWidth = doc.getTextWidth(statusPart) * 1.1;
+          if (labelWidth + statusWidth > colWidth - 6) {
+            const lines: string[] = doc.splitTextToSize(labelPart, colWidth - 7);
+            splitModeLines = lines;
+            headingHeight = lines.length * 3.6 + 4.2;
+          }
+        } else {
+          const lines: string[] = doc.splitTextToSize(item.text, colWidth - 7);
+          splitModeLines = lines;
+          headingHeight = lines.length * 3.6 + 1.2;
+        }
+
+        // Prevent orphan heading at bottom of column/page by keeping it with the start of the next item
+        let minFollowerHeight = 0;
+        if (nextItem?.type === 'body') {
+          minFollowerHeight = 4.2;
+        } else if (nextItem?.type === 'personal_bias') {
+          minFollowerHeight = 7.4;
+        }
+        ensureColSpace(headingHeight + minFollowerHeight + 0.5);
+
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.5);
         if (item.text.includes(' | ')) {
           const [labelPart, statusPart] = item.text.split(' | ');
           const statusColor = getPdfStatusColor(statusPart, theme.isDark);
@@ -1011,7 +1218,7 @@ export async function generateReportPdfBlob({
             y += 4.5;
           } else {
             doc.setTextColor(...theme.headingText);
-            const lLines = doc.splitTextToSize(labelPart, colWidth - 7);
+            const lLines = splitModeLines || doc.splitTextToSize(labelPart, colWidth - 7);
             doc.text(lLines, x, y);
             y += lLines.length * 3.6;
             doc.setTextColor(...statusColor);
@@ -1020,7 +1227,7 @@ export async function generateReportPdfBlob({
           }
         } else {
           doc.setTextColor(...theme.headingText);
-          const lines = doc.splitTextToSize(item.text, colWidth - 7);
+          const lines = splitModeLines || doc.splitTextToSize(item.text, colWidth - 7);
           doc.text(lines, x, y);
           y += lines.length * 3.6 + 1.2;
         }
@@ -1057,8 +1264,12 @@ export async function generateReportPdfBlob({
       } else if (item.type === 'personal_bias') {
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(7.5);
-        doc.setTextColor(...theme.headingText);
         const labelLines = doc.splitTextToSize(`${item.label}:`, colWidth - 7);
+        const bodyLines = doc.splitTextToSize(item.text, colWidth - 7);
+        // Keep the personal bias label together with at least its first wrapped body line on page breaks
+        const minKeepHeight = labelLines.length * 3.1 + (bodyLines.length > 0 ? 3.4 : 0) + 1.0;
+        ensureColSpace(minKeepHeight);
+
         for (const lblLine of labelLines) {
           ensureColSpace(3.4);
           doc.setFont('helvetica', 'bold');
@@ -1068,7 +1279,6 @@ export async function generateReportPdfBlob({
           y += 3.1;
         }
         doc.setTextColor(...theme.primaryText);
-        const bodyLines = doc.splitTextToSize(item.text, colWidth - 7);
         for (const bLine of bodyLines) {
           ensureColSpace(3.4);
           doc.setFont('helvetica', 'bold');
@@ -1734,6 +1944,7 @@ export async function generateFinalReviewPdfBlob(
     unit: 'mm',
     format: 'a4',
   });
+  installPdfTextSanitizer(doc);
 
   const pageWidth = 210;
   const pageHeight = 297;

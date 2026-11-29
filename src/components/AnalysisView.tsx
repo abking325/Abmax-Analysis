@@ -17,6 +17,8 @@ import {
   Copy,
   FileUp,
   Undo2,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   ALL_TIMEFRAME_ORDER,
@@ -26,6 +28,7 @@ import {
   AppNotification,
   DEFAULT_INSTRUMENTS_CONFIG,
   DEFAULT_VISIBILITY_CONFIG,
+  DeepLevelEntry,
   InstrumentsConfig,
   MajorLiquidityItem,
   OpeningCandleEntry,
@@ -63,7 +66,7 @@ import {
 } from '../utils/analysisUtils';
 import { copyScenarioToLiveWorkspace } from '../services/liveMarketService';
 import { exportTextOrDownload } from '../utils/nativeExport';
-import { TimeframeSection } from './TimeframeSection';
+import { LevelKey, TimeframeSection } from './TimeframeSection';
 import { StructureFocusSection } from './StructureFocusSection';
 import {
   normalizeStructureFocusConfig,
@@ -157,6 +160,7 @@ interface AnalysisViewProps {
     input: Omit<AppNotification, 'id' | 'ownerScope' | 'createdAt' | 'read'>
   ) => Promise<void> | void;
   isAnimationPaused?: boolean;
+  enterScrollTrigger?: number;
 }
 
 export const AnalysisView: React.FC<AnalysisViewProps> = ({
@@ -176,10 +180,12 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   featurePreferences = createDefaultAppFeaturePreferences(),
   onEmitNotification,
   isAnimationPaused = false,
+  enterScrollTrigger = 0,
 }) => {
   const { user } = useAuth();
   const [data, setData] = useState<AnalysisData>(initialData);
   const [reportHydrationSeq, setReportHydrationSeq] = useState<number>(1);
+  const [isMetadataOpen, setIsMetadataOpen] = useState<boolean>(true);
   const [expandedTimeframes, setExpandedTimeframes] = useState<Partial<Record<TimeframeId, boolean>>>(() => {
     return (
       initialSessionUI?.expandedTimeframes || {
@@ -194,6 +200,16 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       }
     );
   });
+
+  useEffect(() => {
+    if (enterScrollTrigger <= 0) return;
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+      });
+    });
+  }, [enterScrollTrigger]);
 
   // Live local clock state for display
   const [liveClock, setLiveClock] = useState(() => {
@@ -271,6 +287,9 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
   const unfinishedSupplyDemandRef = useRef(initialSessionUI?.unfinishedSupplyDemand || null);
   const unfinishedTfLevelsRef = useRef<Record<string, any>>(initialSessionUI?.unfinishedTfLevels || {});
   const expandedScenariosRef = useRef<Record<string, boolean>>(initialSessionUI?.expandedScenarios || {});
+  const pendingSessionCopiesRef = useRef<
+    Partial<Record<TimeframeId, Array<{ targetTf: TimeframeId; levelKey: LevelKey; entryId: string }>>>
+  >({});
 
   // Stable ref for onSessionUIChange to prevent dependency loop
   const onSessionUIChangeRef = useRef(onSessionUIChange);
@@ -723,6 +742,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
       if (!verifiedDraft) {
         throw new Error('Local draft verification failed after saving deep analysis.');
       }
+      delete pendingSessionCopiesRef.current[tf];
       dataRef.current = updatedData;
       setData(updatedData);
       // Automatically collapse the editor
@@ -764,7 +784,65 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
     keepTimeframeHeaderVisible(tf);
   };
 
-  // Cancel deep analysis edits: discards unsaved changes, stops debounced autosave resurrection, restores exact snapshot
+  // Copy a newly saved or edited Deep Level independently into selected target timeframes
+  const handleCopyLevelToTimeframes = ({
+    sourceTimeframe,
+    levelKey,
+    entry,
+    targetTimeframes,
+  }: {
+    sourceTimeframe: TimeframeId;
+    levelKey: LevelKey;
+    entry: DeepLevelEntry;
+    targetTimeframes: TimeframeId[];
+  }) => {
+    const cleanTargets = (targetTimeframes || []).filter((t) => t !== sourceTimeframe);
+    if (cleanTargets.length === 0) return;
+    const baseTs = Date.now();
+    const plannedCopies = cleanTargets.map((targetTf, idx) => ({
+      targetTf,
+      entryId: `lvl_${baseTs}_${idx}_${Math.random().toString(36).substring(2, 7)}`,
+    }));
+    const createdTracker: Array<{ targetTf: TimeframeId; levelKey: LevelKey; entryId: string }> = [];
+    updateAnalysis((prev) => {
+      const nextTimeframes = { ...prev.timeframes };
+      plannedCopies.forEach(({ targetTf, entryId }) => {
+        const prevTf = nextTimeframes[targetTf] || createEmptyTimeframeData(targetTf);
+        const existingList = prevTf[levelKey] || [];
+        const normalizedCandidate = (entry.level || '').trim().toLowerCase();
+        const alreadyExists = existingList.some(
+          (item) =>
+            (item.sourceTimeframe === sourceTimeframe && item.sourceLevelId === entry.id) ||
+            (normalizedCandidate && (item.level || '').trim().toLowerCase() === normalizedCandidate)
+        );
+        if (alreadyExists) return;
+        const copiedEntry: DeepLevelEntry = {
+          id: entryId,
+          level: entry.level,
+          note: entry.note,
+          sourceTimeframe,
+          sourceLevelId: entry.id,
+        };
+        createdTracker.push({ targetTf, levelKey, entryId });
+        nextTimeframes[targetTf] = {
+          ...prevTf,
+          [levelKey]: [...existingList, copiedEntry],
+        };
+      });
+      return {
+        ...prev,
+        timeframes: nextTimeframes,
+      };
+    });
+    if (createdTracker.length > 0) {
+      pendingSessionCopiesRef.current[sourceTimeframe] = [
+        ...(pendingSessionCopiesRef.current[sourceTimeframe] || []),
+        ...createdTracker,
+      ];
+    }
+  };
+
+  // Cancel deep analysis edits: discards unsaved changes, removes any copies spawned during the cancelled edit, stops debounced autosave resurrection, restores exact snapshot
   const handleCancelDeep = async (tf: TimeframeId, restoredTfData: TimeframeData) => {
     if (autosaveTimeoutRef.current) {
       clearTimeout(autosaveTimeoutRef.current);
@@ -772,13 +850,45 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
     }
     lastAutosaveCallRef.current = 0;
 
+    if (unfinishedTfLevelsRef.current && unfinishedTfLevelsRef.current[tf]) {
+      const nextLevelsDraft = { ...unfinishedTfLevelsRef.current };
+      delete nextLevelsDraft[tf];
+      unfinishedTfLevelsRef.current = nextLevelsDraft;
+      notifySessionUIChange();
+    }
+
+    const sessionCopies = pendingSessionCopiesRef.current[tf] || [];
+    delete pendingSessionCopiesRef.current[tf];
+
     const currentLatest = dataRef.current || data;
+    const nextTimeframes: AnalysisData['timeframes'] = {
+      ...currentLatest.timeframes,
+      [tf]: deepClone(restoredTfData),
+    };
+    if (sessionCopies.length > 0) {
+      const copyIdsByTarget = new Map<string, Set<string>>();
+      for (const item of sessionCopies) {
+        const key = `${item.targetTf}::${item.levelKey}`;
+        const set = copyIdsByTarget.get(key) || new Set<string>();
+        set.add(item.entryId);
+        copyIdsByTarget.set(key, set);
+      }
+      for (const [compoundKey, idSet] of copyIdsByTarget.entries()) {
+        const [targetTf, levelKey] = compoundKey.split('::') as [TimeframeId, LevelKey];
+        if (targetTf === tf) continue;
+        const targetData = nextTimeframes[targetTf];
+        if (targetData && Array.isArray(targetData[levelKey])) {
+          nextTimeframes[targetTf] = {
+            ...targetData,
+            [levelKey]: (targetData[levelKey] || []).filter((entry) => !idSet.has(entry.id)),
+          };
+        }
+      }
+    }
+
     const nextData: AnalysisData = {
       ...currentLatest,
-      timeframes: {
-        ...currentLatest.timeframes,
-        [tf]: deepClone(restoredTfData),
-      },
+      timeframes: nextTimeframes,
     };
     dataRef.current = nextData;
     setData(nextData);
@@ -1281,6 +1391,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
 
       // 4. Keep editor open, bound to the saved report
       pendingSaveIdRef.current = null;
+      pendingSessionCopiesRef.current = {};
       setIsBoundToReport(true);
       isBoundRef.current = true;
       lastSavedSnapshotRef.current = normalizeReportForContentComparison(savedRecord);
@@ -1735,6 +1846,11 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
     prevConfirmedAlignedRef.current = false;
     setAlignmentCelebrationBanner(null);
     setLastImportUndo(null);
+    unfinishedTfLevelsRef.current = {};
+    unfinishedSupplyDemandRef.current = null;
+    expandedScenariosRef.current = {};
+    pendingSessionCopiesRef.current = {};
+    notifySessionUIChange();
     dataRef.current = fresh;
     setData(fresh);
     setIsBoundToReport(false);
@@ -1857,13 +1973,139 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         </div>
       </div>
 
-      {/* Expandable Structure Focus Section (immediately below Title + Load Template + Import block) */}
+      {/* 2. Collapsible Metadata and Timestamps */}
+      {activeVisibility.otherSections.metadataAndTimestamps !== false && (
+        <div
+          data-testid="analysis-metadata-section"
+          className="rounded-lg bg-app-secondary border border-app mb-4 shadow-2xs overflow-hidden"
+        >
+          <button
+            type="button"
+            onClick={() => setIsMetadataOpen((open) => !open)}
+            aria-expanded={isMetadataOpen}
+            data-testid="analysis-metadata-toggle"
+            className="w-full px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-app-field/50 transition-colors"
+          >
+            <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className="text-xs font-bold text-app-main uppercase tracking-wider shrink-0">
+                Metadata and Timestamps
+              </span>
+              {!isMetadataOpen && (
+                <span
+                  data-testid="analysis-metadata-summary"
+                  className="text-xs text-app-secondary font-medium truncate tabular-nums"
+                >
+                  {data.pair} · {data.date} · {liveClock} ({data.timezone || 'Local'}) · {data.session} · {data.analysisTiming}
+                </span>
+              )}
+            </div>
+            <span className="inline-flex items-center gap-1 text-xs text-app-secondary shrink-0">
+              {isMetadataOpen ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </span>
+          </button>
+
+          {isMetadataOpen && (
+            <div className="px-3.5 sm:px-4 pb-3.5 sm:pb-4 pt-2 border-t border-app grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+              {/* Pair */}
+              <div>
+                <label className="block text-xs font-medium text-app-secondary mb-1">Pair</label>
+                <select
+                  value={data.pair}
+                  onChange={(e) =>
+                    updateAnalysis((prev) => ({ ...prev, pair: e.target.value as TradingPair }))
+                  }
+                  aria-label="Analysis Pair"
+                  className="w-full px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main font-semibold focus:outline-hidden focus:border-emerald-600"
+                >
+                  {getSelectorInstrumentOptions(instrumentsConfig, [data.pair]).map((opt) => (
+                    <option key={opt.symbol} value={opt.symbol}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Date */}
+              <div>
+                <label className="block text-xs font-medium text-app-secondary mb-1">
+                  Analysis Date
+                </label>
+                <input
+                  type="date"
+                  value={data.date}
+                  onChange={(e) =>
+                    updateAnalysis((prev) => ({ ...prev, date: e.target.value }))
+                  }
+                  className="w-full px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+                />
+              </div>
+
+              {/* Time with timezone label */}
+              <div>
+                <label className="block text-xs font-medium text-app-secondary mb-1">
+                  Live Time ({data.timezone || 'Local'})
+                </label>
+                <div className="px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main font-mono tabular-nums flex items-center justify-between">
+                  <span>{liveClock}</span>
+                  <span className="text-[10px] text-emerald-theme uppercase font-semibold">Live</span>
+                </div>
+              </div>
+
+              {/* Session */}
+              <div>
+                <label className="block text-xs font-medium text-app-secondary mb-1">Session</label>
+                <select
+                  value={data.session}
+                  onChange={(e) =>
+                    updateAnalysis((prev) => ({
+                      ...prev,
+                      session: e.target.value as TradingSession,
+                    }))
+                  }
+                  className="w-full px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+                >
+                  <option value="Asian">Asian</option>
+                  <option value="London">London</option>
+                  <option value="NY AM">NY AM</option>
+                  <option value="NY PM">NY PM</option>
+                </select>
+              </div>
+
+              {/* Timing */}
+              <div>
+                <label className="block text-xs font-medium text-app-secondary mb-1">Timing</label>
+                <select
+                  value={data.analysisTiming}
+                  onChange={(e) =>
+                    updateAnalysis((prev) => ({
+                      ...prev,
+                      analysisTiming: e.target.value as AnalysisTiming,
+                    }))
+                  }
+                  className="w-full px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
+                >
+                  <option value="On time">On time</option>
+                  <option value="Before session">Before session</option>
+                  <option value="Before 1 day">Before 1 day</option>
+                </select>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Expandable Structure Focus Section (immediately below Metadata and Timestamps) */}
       {featurePreferences.showStructureFocus !== false && (
         <>
           <StructureFocusSection
             data={data}
             defaultOpen={Boolean(featurePreferences.openStructureFocusByDefault)}
             isAnimationPaused={isAnimationPaused}
+            showExplanations={Boolean(featurePreferences.showAnalysisExplanations)}
             reportSessionKey={`${data.id || 'draft'}::${reportHydrationSeq}`}
             onUpdateFocusConfig={(updater) =>
               updateAnalysis((prev) => ({
@@ -1896,101 +2138,6 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             </div>
           )}
         </>
-      )}
-
-      {/* 2. Metadata and Timestamps */}
-      {activeVisibility.otherSections.metadataAndTimestamps !== false && (
-        <div className="p-4 rounded-lg bg-app-secondary border border-app mb-4 shadow-2xs">
-          <div className="text-xs font-bold text-app-main uppercase tracking-wider mb-3">
-            Metadata and Timestamps
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
-            {/* Pair */}
-            <div>
-              <label className="block text-xs font-medium text-app-secondary mb-1">Pair</label>
-              <select
-                value={data.pair}
-                onChange={(e) =>
-                  updateAnalysis((prev) => ({ ...prev, pair: e.target.value as TradingPair }))
-                }
-                aria-label="Analysis Pair"
-                className="w-full px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main font-semibold focus:outline-hidden focus:border-emerald-600"
-              >
-                {getSelectorInstrumentOptions(instrumentsConfig, [data.pair]).map((opt) => (
-                  <option key={opt.symbol} value={opt.symbol}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Date */}
-            <div>
-              <label className="block text-xs font-medium text-app-secondary mb-1">
-                Analysis Date
-              </label>
-              <input
-                type="date"
-                value={data.date}
-                onChange={(e) =>
-                  updateAnalysis((prev) => ({ ...prev, date: e.target.value }))
-                }
-                className="w-full px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
-              />
-            </div>
-
-            {/* Time with timezone label */}
-            <div>
-              <label className="block text-xs font-medium text-app-secondary mb-1">
-                Live Time ({data.timezone || 'Local'})
-              </label>
-              <div className="px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main font-mono tabular-nums flex items-center justify-between">
-                <span>{liveClock}</span>
-                <span className="text-[10px] text-emerald-theme uppercase font-semibold">Live</span>
-              </div>
-            </div>
-
-            {/* Session */}
-            <div>
-              <label className="block text-xs font-medium text-app-secondary mb-1">Session</label>
-              <select
-                value={data.session}
-                onChange={(e) =>
-                  updateAnalysis((prev) => ({
-                    ...prev,
-                    session: e.target.value as TradingSession,
-                  }))
-                }
-                className="w-full px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
-              >
-                <option value="Asian">Asian</option>
-                <option value="London">London</option>
-                <option value="NY AM">NY AM</option>
-                <option value="NY PM">NY PM</option>
-              </select>
-            </div>
-
-            {/* Timing */}
-            <div>
-              <label className="block text-xs font-medium text-app-secondary mb-1">Timing</label>
-              <select
-                value={data.analysisTiming}
-                onChange={(e) =>
-                  updateAnalysis((prev) => ({
-                    ...prev,
-                    analysisTiming: e.target.value as AnalysisTiming,
-                  }))
-                }
-                className="w-full px-3 py-1.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600"
-              >
-                <option value="On time">On time</option>
-                <option value="Before session">Before session</option>
-                <option value="Before 1 day">Before 1 day</option>
-              </select>
-            </div>
-          </div>
-        </div>
       )}
 
       {/* 3. Overall Alignment Status Card */}
@@ -2117,6 +2264,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                 timeframe={tf}
                 data={data.timeframes[tf] || createEmptyTimeframeData(tf)}
                 allTimeframes={data.timeframes}
+                enabledTimeframes={enabledTimeframes}
                 isExpanded={Boolean(expandedTimeframes[tf])}
                 onToggleExpand={() => toggleTimeframeExpand(tf)}
                 onChangeOverallBias={(b) => handleOverallBiasChange(tf, b)}
@@ -2128,6 +2276,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                 onAttachImage={(dataUrl) => handleAttachImage(tf, dataUrl)}
                 onRemoveImage={() => handleRemoveImage(tf)}
                 onViewImage={(imgId, title) => handleViewImage(imgId, title)}
+                onCopyLevelToTimeframes={handleCopyLevelToTimeframes}
                 visibleSupplyDemandLevels={visibleSd}
                 visibilityConfig={activeVisibility}
                 initialLevelDraft={unfinishedTfLevelsRef.current[tf]}
@@ -2135,6 +2284,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                 openingCandles={data.openingCandles || []}
                 crossedLiquidity={data.crossedLiquidity || []}
                 showAutoManualBiasControls={featurePreferences.showAutoManualBiasControls !== false}
+                showExplanations={Boolean(featurePreferences.showAnalysisExplanations)}
                 isAnimationPaused={isAnimationPaused}
                 reportSessionKey={`${data.id || 'draft'}::${reportHydrationSeq}`}
                 focusScrollRequest={focusScrollRequest}
@@ -2162,6 +2312,8 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             }
             showChecklist={activeVisibility.otherSections.majorLiquidityChecklist !== false}
             showWatchlist={activeVisibility.otherSections.majorLiquidityWatchlist !== false}
+            majorLiquidityConfig={featurePreferences.majorLiquidityConfig}
+            showExplanations={Boolean(featurePreferences.showAnalysisExplanations)}
           />
         </>
       )}
@@ -2201,9 +2353,11 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
                 <h3 className="text-xs font-bold text-app-main uppercase tracking-wider">
                   Opening Candle (OC)
                 </h3>
-                <p className="text-[11px] text-app-secondary mt-0.5">
-                  Record session and timeframe opening levels for bias and confluence.
-                </p>
+                {featurePreferences.showAnalysisExplanations && (
+                  <p className="text-[11px] text-app-secondary mt-0.5">
+                    Record session and timeframe opening levels for bias and confluence.
+                  </p>
+                )}
               </div>
               {!isAddingOc && (
                 <button
@@ -2420,7 +2574,7 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
         </>
       )}
 
-      {/* Optional Retail Strategy Section — immediately above Overall Notes */}
+      {/* Optional Retail Strategy Section */}
       {activeVisibility.otherSections.retailStrategy !== false && (
         <>
           <div
@@ -2438,35 +2592,8 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             }
             onViewImage={handleViewImage}
             userId={user?.id}
+            showExplanations={Boolean(featurePreferences.showAnalysisExplanations)}
           />
-        </>
-      )}
-
-      {/* Overall Notes */}
-      {activeVisibility.otherSections.overallNotes !== false && (
-        <>
-          <div
-            className="border-t-[3px] border-slate-300 dark:border-slate-700/80 my-7 rounded-full"
-            role="separator"
-            aria-orientation="horizontal"
-          />
-          <div className="border border-app rounded-lg bg-app-main p-4 sm:p-5 mb-6 shadow-2xs">
-            <label className="block text-xs font-bold text-app-main uppercase tracking-wider mb-2">
-              Overall Notes
-            </label>
-            <textarea
-              rows={4}
-              spellCheck
-              autoCorrect="on"
-              autoCapitalize="sentences"
-              value={data.overallNotes}
-              onChange={(e) =>
-                updateAnalysis((prev) => ({ ...prev, overallNotes: e.target.value }))
-              }
-              placeholder="Comprehensive trade thesis, high-probability execution zones, key invalidations, risk parameters, and news catalysts..."
-              className="w-full px-3 py-2.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600 focus:bg-app-main resize-y transition-colors leading-relaxed"
-            />
-          </div>
         </>
       )}
 
@@ -2481,8 +2608,10 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
           <PlannedScenariosSection
             scenarios={data.scenarios || []}
             trades={data.trades || []}
+            retailStrategies={data.retailStrategies || []}
             scenarioView={featurePreferences.scenarioView}
             scenarioSortMode={featurePreferences.scenarioSortMode}
+            showExplanations={Boolean(featurePreferences.showAnalysisExplanations)}
             onChange={(updatedScenarios) =>
               updateAnalysis((prev) => ({
                 ...prev,
@@ -2567,6 +2696,37 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({
             onExpandedMapChange={handleExpandedScenariosChange}
             userId={user?.id}
           />
+        </>
+      )}
+
+      {/* Overall Notes (last content section above action bar) */}
+      {activeVisibility.otherSections.overallNotes !== false && (
+        <>
+          <div
+            className="border-t-[3px] border-slate-300 dark:border-slate-700/80 my-7 rounded-full"
+            role="separator"
+            aria-orientation="horizontal"
+          />
+          <div
+            data-testid="analysis-overall-notes-section"
+            className="border border-app rounded-lg bg-app-main p-4 sm:p-5 mb-6 shadow-2xs"
+          >
+            <label className="block text-xs font-bold text-app-main uppercase tracking-wider mb-2">
+              Overall Notes
+            </label>
+            <textarea
+              rows={4}
+              spellCheck
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              value={data.overallNotes}
+              onChange={(e) =>
+                updateAnalysis((prev) => ({ ...prev, overallNotes: e.target.value }))
+              }
+              placeholder="Comprehensive trade thesis, high-probability execution zones, key invalidations, risk parameters, and news catalysts..."
+              className="w-full px-3 py-2.5 text-xs sm:text-sm bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600 focus:bg-app-main resize-y transition-colors leading-relaxed"
+            />
+          </div>
         </>
       )}
 

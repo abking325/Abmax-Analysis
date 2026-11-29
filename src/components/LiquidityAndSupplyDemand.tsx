@@ -12,8 +12,9 @@ import {
 } from 'lucide-react';
 import {
   ALL_TIMEFRAME_ORDER,
+  getEnabledMajorLiquidityOptions,
   getTimeframeDisplayLabel,
-  MAJOR_LIQUIDITY_ITEMS,
+  MajorLiquidityConfig,
   MajorLiquidityItem,
   SupplyDemandLevel,
   TIMEFRAME_ORDER,
@@ -29,6 +30,8 @@ interface MajorLiquidityProps {
   onChangeWatchlist?: (val: string) => void;
   showChecklist?: boolean;
   showWatchlist?: boolean;
+  majorLiquidityConfig?: MajorLiquidityConfig;
+  showExplanations?: boolean;
 }
 
 export const MajorLiquiditySection: React.FC<MajorLiquidityProps> = ({
@@ -38,8 +41,20 @@ export const MajorLiquiditySection: React.FC<MajorLiquidityProps> = ({
   onChangeWatchlist,
   showChecklist = true,
   showWatchlist = true,
+  majorLiquidityConfig,
+  showExplanations = false,
 }) => {
   const [isOpen, setIsOpen] = useState(true);
+
+  const enabledOptions = React.useMemo(
+    () => getEnabledMajorLiquidityOptions(majorLiquidityConfig).map((item) => item.label),
+    [majorLiquidityConfig]
+  );
+
+  const historicalSelected = React.useMemo(() => {
+    const enabledSet = new Set(enabledOptions);
+    return (selectedItems || []).filter((item) => !enabledSet.has(item));
+  }, [enabledOptions, selectedItems]);
 
   if (!showChecklist && !showWatchlist) {
     return null;
@@ -95,11 +110,13 @@ export const MajorLiquiditySection: React.FC<MajorLiquidityProps> = ({
           {/* Major Liquidity Checklist */}
           {showChecklist && (
             <div className={showWatchlist ? 'pt-3 border-t border-app/60' : ''}>
-              <p className="text-xs text-app-secondary mb-2.5 leading-normal">
-                Toggle key liquidity pools that price has swept, mitigated, or crossed:
-              </p>
+              {showExplanations && (
+                <p className="text-xs text-app-secondary mb-2.5 leading-normal">
+                  Toggle key liquidity pools that price has swept, mitigated, or crossed:
+                </p>
+              )}
               <div className="flex flex-wrap gap-1.5 sm:gap-2">
-                {MAJOR_LIQUIDITY_ITEMS.map((item) => {
+                {enabledOptions.map((item) => {
                   const isSelected = selectedItems.includes(item);
                   return (
                     <button
@@ -127,6 +144,25 @@ export const MajorLiquiditySection: React.FC<MajorLiquidityProps> = ({
                     </button>
                   );
                 })}
+                {historicalSelected.map((item) => (
+                  <button
+                    key={`hist_${item}`}
+                    type="button"
+                    onClick={() => onToggleItem(item)}
+                    title="Previously selected option (currently hidden in Settings)"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-dashed border-emerald-500/70 bg-emerald-pale/60 text-bullish font-semibold cursor-pointer"
+                  >
+                    <span className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full border border-emerald-600 bg-emerald-600 text-white text-[10px]">
+                      <Check className="w-2.5 h-2.5 stroke-[3]" />
+                    </span>
+                    <span className="line-through decoration-emerald-700 decoration-1">
+                      {item}
+                    </span>
+                    <span className="text-[10px] font-normal text-app-secondary no-underline">
+                      (Saved)
+                    </span>
+                  </button>
+                ))}
               </div>
             </div>
           )}

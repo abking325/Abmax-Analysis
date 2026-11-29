@@ -417,6 +417,8 @@ function MainAppWorkspace({
     return () => window.removeEventListener('abmax:open-settings', handleOpenSettingsEvent);
   }, []);
 
+  const [analysisEnterSeq, setAnalysisEnterSeq] = useState<number>(0);
+
   // Navigate helper that flushes active Analysis work, scrolls window to top, and switches view safely
   const navigateTo = useCallback(async (view: ActiveView) => {
     if (activeView === 'performance' && performanceDrilldown) {
@@ -457,6 +459,7 @@ function MainAppWorkspace({
 
     if (view === 'analysis') {
       sessionStateRef.current.hasActiveAnalysisSession = true;
+      setAnalysisEnterSeq((seq) => seq + 1);
     }
 
     sessionStateRef.current.scrollPositions[activeView] = window.scrollY;
@@ -476,6 +479,11 @@ function MainAppWorkspace({
     );
     sessionManager.flushNow();
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+      });
+    });
   }, [activeView, handleCloseReportDetails, isBoundToReport, isEditingExistingReport, isReportDetailsOpen, performanceDrilldown]);
 
   const handleLaunchJournalFromTrade = useCallback(
@@ -1383,6 +1391,7 @@ function MainAppWorkspace({
             featurePreferences={featurePreferences}
             onEmitNotification={emitNotification}
             isAnimationPaused={isAnimationPaused}
+            enterScrollTrigger={analysisEnterSeq}
           />
         )}
 

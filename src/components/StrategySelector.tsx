@@ -1,22 +1,31 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { BookMarked, Check, Settings, Sparkles } from 'lucide-react';
 import {
+  getTimeframeDisplayLabel,
+  RetailStrategyEntry,
   StrategySnapshot,
   TradingStrategy,
   createStrategySnapshot,
 } from '../types/journal';
 import { getStrategiesForScope, getStrategyById } from '../services/db';
 
+export type StrategySourceType = 'saved_strategy' | 'retail_analysis' | 'custom';
+
 export interface StrategySelectionChange {
   strategyId?: string;
+  retailStrategyId?: string;
+  strategySourceType?: StrategySourceType;
   strategy: string;
   strategySnapshot?: StrategySnapshot;
 }
 
 interface StrategySelectorProps {
   strategyId?: string;
+  retailStrategyId?: string;
+  strategySourceType?: StrategySourceType;
   strategy: string;
   strategySnapshot?: StrategySnapshot;
+  retailStrategies?: RetailStrategyEntry[];
   userId?: string | null;
   onChange: (change: StrategySelectionChange) => void;
   /** Optional helper to populate target scenario fields ONLY on explicit user confirmation */
@@ -33,11 +42,52 @@ interface StrategySelectorProps {
 
 const CUSTOM_SENTINEL = '__custom__';
 const NONE_SENTINEL = '';
+const RETAIL_PREFIX = 'retail::';
+
+export function buildRetailStrategySnapshot(rs: RetailStrategyEntry): StrategySnapshot {
+  const tfLabel = getTimeframeDisplayLabel(rs.timeframe);
+  const titleText = (rs.title || '').trim() || rs.presetKey || 'Retail Setup';
+  const name = `${tfLabel} — ${titleText}`;
+  const description = [
+    `Retail Setup (${tfLabel})`,
+    rs.presetKey ? `Preset: ${rs.presetKey}` : '',
+    rs.interpretation ? `Interpretation: ${rs.interpretation}` : '',
+    rs.keyZoneOrBoundary ? `Zone: ${rs.keyZoneOrBoundary}` : '',
+    rs.configuration ? `Config: ${rs.configuration}` : '',
+    rs.recordedValue ? `Value: ${rs.recordedValue}` : '',
+    rs.notes ? `Notes: ${rs.notes}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const entryRules = [
+    rs.necklineOrTrigger ? `Trigger: ${rs.necklineOrTrigger}` : '',
+    rs.signalOrCondition ? `Signal: ${rs.signalOrCondition}` : '',
+    rs.breakoutStatus ? `Breakout: ${rs.breakoutStatus}` : '',
+    rs.volumeOrConfirmation ? `Confirmation: ${rs.volumeOrConfirmation}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const invalidationConditions = rs.targetOrInvalidationNotes
+    ? `Target / Invalidation: ${rs.targetOrInvalidationNotes}`
+    : '';
+  return {
+    id: rs.id,
+    name,
+    description,
+    entryRules,
+    invalidationConditions,
+    notes: rs.notes || '',
+    capturedAt: rs.updatedAt || Date.now(),
+  };
+}
 
 export const StrategySelector: React.FC<StrategySelectorProps> = ({
   strategyId,
+  retailStrategyId,
+  strategySourceType,
   strategy,
   strategySnapshot,
+  retailStrategies = [],
   userId,
   onChange,
   hasExistingTargetContent = false,
@@ -49,8 +99,16 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
 }) => {
   const [strategies, setStrategies] = useState<TradingStrategy[]>([]);
   const [referencedStrategy, setReferencedStrategy] = useState<TradingStrategy | null>(null);
+  const isRetailSelected = Boolean(
+    (strategySourceType === 'retail_analysis' || (!strategyId && retailStrategyId)) &&
+      retailStrategyId
+  );
   const [isCustomMode, setIsCustomMode] = useState<boolean>(() =>
-    Boolean(!strategyId && strategy && strategy.trim().length > 0)
+    Boolean(
+      !strategyId &&
+        !isRetailSelected &&
+        (strategySourceType === 'custom' || (strategy && strategy.trim().length > 0))
+    )
   );
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
 
@@ -74,9 +132,14 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
   }, [loadStrategies]);
 
   useEffect(() => {
+    if (isRetailSelected) {
+      setReferencedStrategy(null);
+      setIsCustomMode(false);
+      return;
+    }
     if (!strategyId) {
       setReferencedStrategy(null);
-      if (strategy && strategy.trim().length > 0) {
+      if (strategySourceType === 'custom' || (strategy && strategy.trim().length > 0)) {
         setIsCustomMode(true);
       }
       return;
@@ -96,19 +159,28 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
     return () => {
       mounted = false;
     };
-  }, [strategyId, strategies, strategy]);
+  }, [strategyId, isRetailSelected, strategySourceType, strategies, strategy]);
 
   const activeStrategies = strategies.filter((s) => !s.isArchived);
   const showArchivedLinked =
     Boolean(strategyId) && !activeStrategies.some((s) => s.id === strategyId);
 
-  const selectedStrategyObj: TradingStrategy | StrategySnapshot | null =
-    (strategyId && (strategies.find((s) => s.id === strategyId) || referencedStrategy || strategySnapshot)) ||
-    null;
+  const selectedRetailEntry = isRetailSelected
+    ? retailStrategies.find((rs) => rs.id === retailStrategyId) || null
+    : null;
+  const showMissingLinkedRetail =
+    Boolean(isRetailSelected && retailStrategyId) && !selectedRetailEntry;
+
+  const selectedStrategyObj: TradingStrategy | StrategySnapshot | null = isRetailSelected
+    ? (selectedRetailEntry ? buildRetailStrategySnapshot(selectedRetailEntry) : strategySnapshot || null)
+    : (strategyId && (strategies.find((s) => s.id === strategyId) || referencedStrategy || strategySnapshot)) ||
+      null;
 
   const selectValue = isCustomMode
     ? CUSTOM_SENTINEL
-    : strategyId || NONE_SENTINEL;
+    : isRetailSelected && retailStrategyId
+      ? `${RETAIL_PREFIX}${retailStrategyId}`
+      : strategyId || NONE_SENTINEL;
 
   const handleSelectChange = (val: string) => {
     setConfirmApplyOpen(false);
@@ -116,6 +188,8 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
       setIsCustomMode(false);
       onChange({
         strategyId: undefined,
+        retailStrategyId: undefined,
+        strategySourceType: undefined,
         strategy: '',
         strategySnapshot: undefined,
       });
@@ -126,9 +200,36 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
       setIsCustomMode(true);
       onChange({
         strategyId: undefined,
+        retailStrategyId: undefined,
+        strategySourceType: 'custom',
         strategy: strategy || '',
         strategySnapshot: undefined,
       });
+      return;
+    }
+
+    if (val.startsWith(RETAIL_PREFIX)) {
+      const targetRetailId = val.slice(RETAIL_PREFIX.length);
+      const pickedRetail = retailStrategies.find((rs) => rs.id === targetRetailId);
+      setIsCustomMode(false);
+      if (pickedRetail) {
+        const snap = buildRetailStrategySnapshot(pickedRetail);
+        onChange({
+          strategyId: undefined,
+          retailStrategyId: pickedRetail.id,
+          strategySourceType: 'retail_analysis',
+          strategy: snap.name,
+          strategySnapshot: snap,
+        });
+      } else if (strategySnapshot && retailStrategyId === targetRetailId) {
+        onChange({
+          strategyId: undefined,
+          retailStrategyId: targetRetailId,
+          strategySourceType: 'retail_analysis',
+          strategy: strategySnapshot.name || strategy,
+          strategySnapshot,
+        });
+      }
       return;
     }
 
@@ -140,6 +241,8 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
       setIsCustomMode(false);
       onChange({
         strategyId: picked.id,
+        retailStrategyId: undefined,
+        strategySourceType: 'saved_strategy',
         strategy: picked.name,
         strategySnapshot: createStrategySnapshot(picked),
       });
@@ -147,6 +250,8 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
       setIsCustomMode(false);
       onChange({
         strategyId,
+        retailStrategyId: undefined,
+        strategySourceType: 'saved_strategy',
         strategy: strategySnapshot.name || strategy,
         strategySnapshot,
       });
@@ -224,15 +329,37 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
         aria-label={label}
       >
         <option value={NONE_SENTINEL}>No strategy selected</option>
-        {activeStrategies.map((s) => (
-          <option key={s.id} value={s.id}>
-            {s.name}
-          </option>
-        ))}
-        {showArchivedLinked && strategyId && (
-          <option value={strategyId}>
-            {referencedStrategy?.name || strategySnapshot?.name || strategy || 'Linked Strategy'} (Archived)
-          </option>
+        {(activeStrategies.length > 0 || showArchivedLinked) && (
+          <optgroup label="Saved Strategies">
+            {activeStrategies.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+            {showArchivedLinked && strategyId && (
+              <option value={strategyId}>
+                {referencedStrategy?.name || strategySnapshot?.name || strategy || 'Linked Strategy'} (Archived)
+              </option>
+            )}
+          </optgroup>
+        )}
+        {(retailStrategies.length > 0 || showMissingLinkedRetail) && (
+          <optgroup label="Retail Setups from this Analysis">
+            {retailStrategies.map((rs) => {
+              const tfLabel = getTimeframeDisplayLabel(rs.timeframe);
+              const titleText = (rs.title || '').trim() || rs.presetKey || 'Retail Setup';
+              return (
+                <option key={rs.id} value={`${RETAIL_PREFIX}${rs.id}`}>
+                  {tfLabel} — {titleText}
+                </option>
+              );
+            })}
+            {showMissingLinkedRetail && retailStrategyId && (
+              <option value={`${RETAIL_PREFIX}${retailStrategyId}`}>
+                {strategySnapshot?.name || strategy || 'Linked Retail Setup'} (Snapshot)
+              </option>
+            )}
+          </optgroup>
         )}
         <option value={CUSTOM_SENTINEL}>Custom / type manually</option>
       </select>
@@ -244,6 +371,8 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
           onChange={(e) =>
             onChange({
               strategyId: undefined,
+              retailStrategyId: undefined,
+              strategySourceType: 'custom',
               strategy: e.target.value,
               strategySnapshot: undefined,
             })

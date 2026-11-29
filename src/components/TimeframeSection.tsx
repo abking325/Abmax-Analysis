@@ -23,6 +23,7 @@ import {
   StructureConfirmation,
   StructureDirection,
   SupplyDemandLevel,
+  TIMEFRAME_ORDER,
   TimeframeData,
   TimeframeId,
   WorkspaceVisibilityConfig,
@@ -43,14 +44,98 @@ import {
   getTimeframeOcLevel,
   getTimeframeLiquidityTaken,
   getTimeframePairAlignments,
+  normalizePrice,
 } from '../utils/analysisUtils';
 import { StructureTracker } from './StructureTracker';
 import { checkFractalSwingContradiction } from '../utils/structureFocus';
+import type {
+  UnfinishedTfLevelDraft,
+  UnfinishedTfLevelEntryDraft,
+} from '../services/sessionRestoration';
+
+export type LevelKey =
+  | 'supplyLevels'
+  | 'demandLevels'
+  | 'supportLevels'
+  | 'resistanceLevels'
+  | 'liquidityLevels';
+
+interface LevelDraftFormState {
+  price: string;
+  note: string;
+  targetTimeframes: TimeframeId[];
+}
+
+function normalizeLevelComparisonKey(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  const single = normalizePrice(trimmed);
+  if (single) return single;
+  const rangeParts = trimmed.split(/\s*[-–—/]\s*/).filter(Boolean);
+  if (rangeParts.length === 2) {
+    const a = normalizePrice(rangeParts[0]) || rangeParts[0].trim().toLowerCase();
+    const b = normalizePrice(rangeParts[1]) || rangeParts[1].trim().toLowerCase();
+    return `${a}-${b}`;
+  }
+  return trimmed.replace(/\s+/g, ' ').toLowerCase();
+}
+
+function parseInitialLevelDrafts(raw?: UnfinishedTfLevelDraft): {
+  addDraftsByKey: Partial<Record<LevelKey, LevelDraftFormState>>;
+  editDraftsByKey: Partial<Record<LevelKey, Record<string, LevelDraftFormState>>>;
+} {
+  const addDraftsByKey: Partial<Record<LevelKey, LevelDraftFormState>> = {};
+  const editDraftsByKey: Partial<Record<LevelKey, Record<string, LevelDraftFormState>>> = {};
+
+  if (!raw || typeof raw !== 'object') {
+    return { addDraftsByKey, editDraftsByKey };
+  }
+
+  if (raw.addDraftsByKey && typeof raw.addDraftsByKey === 'object') {
+    for (const [k, v] of Object.entries(raw.addDraftsByKey)) {
+      if (v && typeof v === 'object') {
+        addDraftsByKey[k as LevelKey] = {
+          price: typeof v.price === 'string' ? v.price : '',
+          note: typeof v.note === 'string' ? v.note : '',
+          targetTimeframes: Array.isArray(v.targetTimeframes) ? v.targetTimeframes : [],
+        };
+      }
+    }
+  } else if (raw.addingLevelKey) {
+    addDraftsByKey[raw.addingLevelKey as LevelKey] = {
+      price: typeof raw.newLevelPrice === 'string' ? raw.newLevelPrice : '',
+      note: typeof raw.newLevelNote === 'string' ? raw.newLevelNote : '',
+      targetTimeframes: [],
+    };
+  }
+
+  if (raw.editDraftsByKey && typeof raw.editDraftsByKey === 'object') {
+    for (const [k, entries] of Object.entries(raw.editDraftsByKey)) {
+      if (!entries || typeof entries !== 'object') continue;
+      const mapped: Record<string, LevelDraftFormState> = {};
+      for (const [id, v] of Object.entries(entries)) {
+        if (v && typeof v === 'object') {
+          mapped[id] = {
+            price: typeof v.price === 'string' ? v.price : '',
+            note: typeof v.note === 'string' ? v.note : '',
+            targetTimeframes: Array.isArray(v.targetTimeframes) ? v.targetTimeframes : [],
+          };
+        }
+      }
+      if (Object.keys(mapped).length > 0) {
+        editDraftsByKey[k as LevelKey] = mapped;
+      }
+    }
+  }
+
+  return { addDraftsByKey, editDraftsByKey };
+}
 
 interface TimeframeSectionProps {
   timeframe: TimeframeId;
   data: TimeframeData;
   allTimeframes?: Partial<Record<TimeframeId, TimeframeData>> & Record<string, TimeframeData>;
+  enabledTimeframes?: TimeframeId[];
   isExpanded: boolean;
   onToggleExpand: () => void;
   onChangeOverallBias: (bias: OverallBias) => void;
@@ -62,27 +147,20 @@ interface TimeframeSectionProps {
   onAttachImage: (dataUrl: string) => Promise<void>;
   onRemoveImage: () => Promise<void>;
   onViewImage: (imageId: string, title: string) => void;
+  onCopyLevelToTimeframes?: (params: {
+    sourceTimeframe: TimeframeId;
+    levelKey: LevelKey;
+    entry: DeepLevelEntry;
+    targetTimeframes: TimeframeId[];
+  }) => void;
   visibleSupplyDemandLevels: SupplyDemandLevel[];
   visibilityConfig?: WorkspaceVisibilityConfig;
-  initialLevelDraft?: {
-    addingLevelKey: string | null;
-    newLevelPrice: string;
-    newLevelNote: string;
-    editingLevelId: string | null;
-    editLevelPrice: string;
-    editLevelNote: string;
-  };
-  onLevelDraftChange?: (draft: {
-    addingLevelKey: string | null;
-    newLevelPrice: string;
-    newLevelNote: string;
-    editingLevelId: string | null;
-    editLevelPrice: string;
-    editLevelNote: string;
-  }) => void;
+  initialLevelDraft?: UnfinishedTfLevelDraft;
+  onLevelDraftChange?: (draft: UnfinishedTfLevelDraft) => void;
   openingCandles?: OpeningCandleEntry[];
   crossedLiquidity?: MajorLiquidityItem[];
   showAutoManualBiasControls?: boolean;
+  showExplanations?: boolean;
   isAnimationPaused?: boolean;
   reportSessionKey?: string;
   focusScrollRequest?: { timeframe: TimeframeId; field: 'swing' | 'internal' | 'fractal'; seq: number } | null;
@@ -92,6 +170,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
   timeframe,
   data,
   allTimeframes,
+  enabledTimeframes,
   isExpanded,
   onToggleExpand,
   onChangeOverallBias,
@@ -103,6 +182,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
   onAttachImage,
   onRemoveImage,
   onViewImage,
+  onCopyLevelToTimeframes,
   visibleSupplyDemandLevels,
   visibilityConfig,
   initialLevelDraft,
@@ -110,12 +190,15 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
   openingCandles,
   crossedLiquidity,
   showAutoManualBiasControls = true,
+  showExplanations = false,
   isAnimationPaused = false,
   reportSessionKey = 'default',
   focusScrollRequest = null,
 }) => {
   const sectionRef = useRef<HTMLElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const addInputRefs = useRef<Partial<Record<LevelKey, HTMLInputElement | null>>>({});
+  const editInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [showRemoveImageConfirm, setShowRemoveImageConfirm] = useState(false);
@@ -147,15 +230,31 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
     return () => clearTimeout(timer);
   }, [focusScrollRequest, timeframe, isExpanded, isAnimationPaused]);
 
-  // Phase 2: Active inline adding key ('supplyLevels' | 'demandLevels' | 'supportLevels' | 'resistanceLevels' | 'liquidityLevels' | null)
-  const [addingLevelKey, setAddingLevelKey] = useState<string | null>(initialLevelDraft?.addingLevelKey || null);
-  const [newLevelPrice, setNewLevelPrice] = useState(initialLevelDraft?.newLevelPrice || '');
-  const [newLevelNote, setNewLevelNote] = useState(initialLevelDraft?.newLevelNote || '');
+  // Independent per-LevelKey add & edit drafts so switching between level keys never discards entered prices
+  const [addDraftsByKey, setAddDraftsByKey] = useState<
+    Partial<Record<LevelKey, LevelDraftFormState>>
+  >(() => parseInitialLevelDrafts(initialLevelDraft).addDraftsByKey);
+  const [editDraftsByKey, setEditDraftsByKey] = useState<
+    Partial<Record<LevelKey, Record<string, LevelDraftFormState>>>
+  >(() => parseInitialLevelDrafts(initialLevelDraft).editDraftsByKey);
+  const [duplicateConflictPrompt, setDuplicateConflictPrompt] = useState<{
+    mode: 'add' | 'edit';
+    key: LevelKey;
+    entryId?: string;
+    duplicateTfs: TimeframeId[];
+    nonDuplicateTfs: TimeframeId[];
+  } | null>(null);
 
-  // Phase 2: Active inline editing entry ID
-  const [editingLevelId, setEditingLevelId] = useState<string | null>(initialLevelDraft?.editingLevelId || null);
-  const [editLevelPrice, setEditLevelPrice] = useState(initialLevelDraft?.editLevelPrice || '');
-  const [editLevelNote, setEditLevelNote] = useState(initialLevelDraft?.editLevelNote || '');
+  const prevLevelSessionRef = useRef<string>(reportSessionKey);
+  useEffect(() => {
+    if (prevLevelSessionRef.current !== reportSessionKey) {
+      prevLevelSessionRef.current = reportSessionKey;
+      const parsed = parseInitialLevelDrafts(initialLevelDraft);
+      setAddDraftsByKey(parsed.addDraftsByKey);
+      setEditDraftsByKey(parsed.editDraftsByKey);
+      setDuplicateConflictPrompt(null);
+    }
+  }, [reportSessionKey, initialLevelDraft]);
 
   const onLevelDraftChangeRef = useRef(onLevelDraftChange);
   useEffect(() => {
@@ -164,15 +263,35 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
 
   // Notify parent on draft updates
   useEffect(() => {
+    const serializedAdd: Record<string, UnfinishedTfLevelEntryDraft> = {};
+    for (const [k, v] of Object.entries(addDraftsByKey)) {
+      if (v) {
+        serializedAdd[k] = {
+          price: v.price,
+          note: v.note,
+          targetTimeframes: v.targetTimeframes,
+        };
+      }
+    }
+    const serializedEdit: Record<string, Record<string, UnfinishedTfLevelEntryDraft>> = {};
+    for (const [k, entries] of Object.entries(editDraftsByKey)) {
+      if (!entries || Object.keys(entries).length === 0) continue;
+      serializedEdit[k] = {};
+      for (const [id, v] of Object.entries(entries)) {
+        if (v) {
+          serializedEdit[k][id] = {
+            price: v.price,
+            note: v.note,
+            targetTimeframes: v.targetTimeframes,
+          };
+        }
+      }
+    }
     onLevelDraftChangeRef.current?.({
-      addingLevelKey,
-      newLevelPrice,
-      newLevelNote,
-      editingLevelId,
-      editLevelPrice,
-      editLevelNote,
+      addDraftsByKey: serializedAdd,
+      editDraftsByKey: serializedEdit,
     });
-  }, [addingLevelKey, newLevelPrice, newLevelNote, editingLevelId, editLevelPrice, editLevelNote]);
+  }, [addDraftsByKey, editDraftsByKey]);
 
   // Phase 2: Confirmation for removal
   const [confirmDeleteLevelId, setConfirmDeleteLevelId] = useState<string | null>(null);
@@ -317,13 +436,13 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
   };
 
   const hasUnsavedDeepChanges = () => {
+    if (Object.keys(addDraftsByKey).length > 0) {
+      return true;
+    }
     if (
-      addingLevelKey ||
-      editingLevelId ||
-      newLevelPrice.trim() ||
-      newLevelNote.trim() ||
-      editLevelPrice.trim() ||
-      editLevelNote.trim()
+      Object.values(editDraftsByKey).some(
+        (entries) => Boolean(entries && Object.keys(entries).length > 0)
+      )
     ) {
       return true;
     }
@@ -336,18 +455,19 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
 
   const executeCancelDeep = async () => {
     const restored = deepClone(preEditSnapshotRef.current || data);
-    setAddingLevelKey(null);
-    setNewLevelPrice('');
-    setNewLevelNote('');
-    setEditingLevelId(null);
-    setEditLevelPrice('');
-    setEditLevelNote('');
+    setAddDraftsByKey({});
+    setEditDraftsByKey({});
+    setDuplicateConflictPrompt(null);
     setConfirmDeleteLevelId(null);
     setShowResetConfirm(false);
     setShowRemoveImageConfirm(false);
     setShowCancelConfirm(false);
     setPasteError(null);
     setDeepSaveErrorMsg(null);
+    onLevelDraftChangeRef.current?.({
+      addDraftsByKey: {},
+      editDraftsByKey: {},
+    });
     if (onCancelDeep) {
       await onCancelDeep(restored);
     } else {
@@ -364,69 +484,192 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
     }
   };
 
-  // Phase 2: Level array helpers & management
-  type LevelKey = 'supplyLevels' | 'demandLevels' | 'supportLevels' | 'resistanceLevels' | 'liquidityLevels';
+  // Other visible timeframes for "Also add to" copying (distinguishes Monthly vs 1M (1 min))
+  const copyTargetTimeframes = (
+    enabledTimeframes && enabledTimeframes.length > 0 ? enabledTimeframes : TIMEFRAME_ORDER
+  ).filter((tf) => tf !== timeframe);
 
+  const findDuplicateCopyTargets = (
+    key: LevelKey,
+    rawPrice: string,
+    targets: TimeframeId[]
+  ): { duplicateTfs: TimeframeId[]; nonDuplicateTfs: TimeframeId[] } => {
+    const candidateKey = normalizeLevelComparisonKey(rawPrice);
+    const duplicateTfs: TimeframeId[] = [];
+    const nonDuplicateTfs: TimeframeId[] = [];
+    for (const targetTf of targets) {
+      const existingList = allTimeframes?.[targetTf]?.[key] || [];
+      const hasDup =
+        Boolean(candidateKey) &&
+        existingList.some((item) => normalizeLevelComparisonKey(item.level) === candidateKey);
+      if (hasDup) {
+        duplicateTfs.push(targetTf);
+      } else {
+        nonDuplicateTfs.push(targetTf);
+      }
+    }
+    return { duplicateTfs, nonDuplicateTfs };
+  };
+
+  // Phase 2: Level array helpers & management (per-LevelKey draft isolation)
   const handleStartAddLevel = (key: LevelKey) => {
-    setAddingLevelKey(key);
-    setNewLevelPrice('');
-    setNewLevelNote('');
-    setEditingLevelId(null);
+    setAddDraftsByKey((prev) => ({
+      ...prev,
+      [key]: prev[key] || { price: '', note: '', targetTimeframes: [] },
+    }));
+    setDuplicateConflictPrompt(null);
     setConfirmDeleteLevelId(null);
+    requestAnimationFrame(() => {
+      addInputRefs.current[key]?.focus();
+    });
   };
 
-  const handleCancelAddLevel = () => {
-    setAddingLevelKey(null);
-    setNewLevelPrice('');
-    setNewLevelNote('');
+  const handleCancelAddLevel = (key: LevelKey) => {
+    setAddDraftsByKey((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (duplicateConflictPrompt?.mode === 'add' && duplicateConflictPrompt.key === key) {
+      setDuplicateConflictPrompt(null);
+    }
   };
 
-  const handleSaveNewLevel = (key: LevelKey) => {
-    // If completely empty, do not create a misleading card
-    if (!newLevelPrice.trim() && !newLevelNote.trim()) {
-      handleCancelAddLevel();
+  const commitNewLevel = (key: LevelKey, targetsToCopy: TimeframeId[]) => {
+    const draft = addDraftsByKey[key];
+    if (!draft) return;
+    if (!draft.price.trim() && !draft.note.trim()) {
+      handleCancelAddLevel(key);
       return;
     }
     const newEntry: DeepLevelEntry = {
       id: `lvl_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      level: newLevelPrice, // Keep exact price string, including trailing decimal zeros
-      note: newLevelNote.trim(),
+      level: draft.price, // Keep exact price string, including trailing decimal zeros
+      note: draft.note.trim(),
     };
     onUpdateField((prev) => ({
       ...prev,
       [key]: [...(prev[key] || []), newEntry],
     }));
-    setAddingLevelKey(null);
-    setNewLevelPrice('');
-    setNewLevelNote('');
+    if (targetsToCopy.length > 0) {
+      onCopyLevelToTimeframes?.({
+        sourceTimeframe: timeframe,
+        levelKey: key,
+        entry: newEntry,
+        targetTimeframes: targetsToCopy,
+      });
+    }
+    handleCancelAddLevel(key);
   };
 
-  const handleStartEditLevel = (entry: DeepLevelEntry) => {
-    setEditingLevelId(entry.id);
-    setEditLevelPrice(entry.level);
-    setEditLevelNote(entry.note || '');
-    setAddingLevelKey(null);
+  const handleSaveNewLevel = (key: LevelKey) => {
+    const draft = addDraftsByKey[key];
+    if (!draft) return;
+    if (!draft.price.trim() && !draft.note.trim()) {
+      handleCancelAddLevel(key);
+      return;
+    }
+    const targets = (draft.targetTimeframes || []).filter((t) => t !== timeframe);
+    if (targets.length > 0) {
+      const { duplicateTfs, nonDuplicateTfs } = findDuplicateCopyTargets(key, draft.price, targets);
+      if (duplicateTfs.length > 0) {
+        setDuplicateConflictPrompt({
+          mode: 'add',
+          key,
+          duplicateTfs,
+          nonDuplicateTfs,
+        });
+        return;
+      }
+    }
+    commitNewLevel(key, targets);
+  };
+
+  const handleStartEditLevel = (key: LevelKey, entry: DeepLevelEntry) => {
+    setEditDraftsByKey((prev) => ({
+      ...prev,
+      [key]: {
+        ...(prev[key] || {}),
+        [entry.id]: {
+          price: entry.level,
+          note: entry.note || '',
+          targetTimeframes: [],
+        },
+      },
+    }));
+    setDuplicateConflictPrompt(null);
     setConfirmDeleteLevelId(null);
+    requestAnimationFrame(() => {
+      editInputRefs.current[`${key}::${entry.id}`]?.focus();
+    });
   };
 
-  const handleCancelEditLevel = () => {
-    setEditingLevelId(null);
-    setEditLevelPrice('');
-    setEditLevelNote('');
+  const handleCancelEditLevel = (key: LevelKey, id: string) => {
+    setEditDraftsByKey((prev) => {
+      const keyMap = { ...(prev[key] || {}) };
+      delete keyMap[id];
+      const next = { ...prev };
+      if (Object.keys(keyMap).length === 0) {
+        delete next[key];
+      } else {
+        next[key] = keyMap;
+      }
+      return next;
+    });
+    if (
+      duplicateConflictPrompt?.mode === 'edit' &&
+      duplicateConflictPrompt.key === key &&
+      duplicateConflictPrompt.entryId === id
+    ) {
+      setDuplicateConflictPrompt(null);
+    }
   };
 
-  const handleSaveEditLevel = (key: LevelKey, id: string) => {
+  const commitEditLevel = (key: LevelKey, id: string, targetsToCopy: TimeframeId[]) => {
+    const draft = editDraftsByKey[key]?.[id];
+    if (!draft) return;
+    const savedEntry: DeepLevelEntry = {
+      id,
+      level: draft.price,
+      note: draft.note.trim(),
+    };
     onUpdateField((prev) => ({
       ...prev,
       [key]: (prev[key] || []).map((item) =>
         item.id === id
-          ? { ...item, level: editLevelPrice, note: editLevelNote.trim() }
+          ? { ...item, level: draft.price, note: draft.note.trim() }
           : item
       ),
     }));
-    setEditingLevelId(null);
-    setEditLevelPrice('');
-    setEditLevelNote('');
+    if (targetsToCopy.length > 0) {
+      onCopyLevelToTimeframes?.({
+        sourceTimeframe: timeframe,
+        levelKey: key,
+        entry: savedEntry,
+        targetTimeframes: targetsToCopy,
+      });
+    }
+    handleCancelEditLevel(key, id);
+  };
+
+  const handleSaveEditLevel = (key: LevelKey, id: string) => {
+    const draft = editDraftsByKey[key]?.[id];
+    if (!draft) return;
+    const targets = (draft.targetTimeframes || []).filter((t) => t !== timeframe);
+    if (targets.length > 0) {
+      const { duplicateTfs, nonDuplicateTfs } = findDuplicateCopyTargets(key, draft.price, targets);
+      if (duplicateTfs.length > 0) {
+        setDuplicateConflictPrompt({
+          mode: 'edit',
+          key,
+          entryId: id,
+          duplicateTfs,
+          nonDuplicateTfs,
+        });
+        return;
+      }
+    }
+    commitEditLevel(key, id, targets);
   };
 
   const handleConfirmRemoveLevel = (key: LevelKey, id: string) => {
@@ -437,6 +680,40 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
     setConfirmDeleteLevelId(null);
   };
 
+  const renderCopyTargetChips = (
+    selectedTargets: TimeframeId[],
+    onToggleTarget: (targetTf: TimeframeId) => void
+  ) => {
+    if (copyTargetTimeframes.length === 0) return null;
+    return (
+      <div className="flex-1 min-w-0">
+        <span className="block text-[10px] font-semibold uppercase text-app-secondary mb-1">
+          Also add to
+        </span>
+        <div className="flex flex-wrap gap-1">
+          {copyTargetTimeframes.map((targetTf) => {
+            const isSelected = selectedTargets.includes(targetTf);
+            return (
+              <button
+                key={targetTf}
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() => onToggleTarget(targetTf)}
+                className={`px-2 py-0.5 min-h-[26px] text-[11px] rounded border transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'bg-emerald-theme text-white border-emerald-600 font-semibold'
+                    : 'bg-app-field text-app-secondary border-app hover:text-app-main'
+                }`}
+              >
+                {getTimeframeDisplayLabel(targetTf)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
   const renderLevelSection = (
     title: string,
     buttonLabel: string,
@@ -444,7 +721,9 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
     tagColor: string
   ) => {
     const list = data[key] || [];
-    const isAdding = addingLevelKey === key;
+    const addDraft = addDraftsByKey[key];
+    const isAdding = Boolean(addDraft);
+    const keyEditMap = editDraftsByKey[key] || {};
 
     return (
       <div className="py-2.5 border-b border-app last:border-b-0">
@@ -477,46 +756,106 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
           <div className="space-y-2 mt-1.5">
             {list.map((entry, idx) => {
               const entryId = entry.id || `lvl_fallback_${idx}`;
-              const isEditing = editingLevelId === entryId;
+              const editDraft = keyEditMap[entryId];
+              const isEditing = Boolean(editDraft);
               const isDeleting = confirmDeleteLevelId === entryId;
+              const isEditDupConflict =
+                duplicateConflictPrompt?.mode === 'edit' &&
+                duplicateConflictPrompt.key === key &&
+                duplicateConflictPrompt.entryId === entryId;
 
-              if (isEditing) {
-                // Compact inline editor for existing entry
+              if (isEditing && editDraft) {
                 return (
                   <div
                     key={entryId}
                     className="p-2.5 rounded bg-emerald-50/30 dark:bg-emerald-950/20 border border-emerald-500/40 space-y-2"
                   >
-                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-start gap-2">
                       <div className="flex-1">
                         <label className="block text-[10px] font-semibold uppercase text-app-secondary mb-0.5">
                           Price or range (exact)
                         </label>
                         <input
+                          ref={(el) => {
+                            editInputRefs.current[`${key}::${entryId}`] = el;
+                          }}
                           type="text"
-                          value={editLevelPrice}
-                          onChange={(e) => setEditLevelPrice(e.target.value)}
+                          value={editDraft.price}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEditDraftsByKey((prev) => ({
+                              ...prev,
+                              [key]: {
+                                ...(prev[key] || {}),
+                                [entryId]: { ...editDraft, price: val },
+                              },
+                            }));
+                            if (isEditDupConflict) setDuplicateConflictPrompt(null);
+                          }}
                           placeholder="e.g. 2685.50 or 2685.50 - 2690.00"
                           className="w-full px-2.5 py-1 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
-                          autoFocus
                         />
                       </div>
-                      <div className="flex-1">
-                        <label className="block text-[10px] font-semibold uppercase text-app-secondary mb-0.5">
-                          Optional notes
-                        </label>
-                        <input
-                          type="text"
-                          spellCheck
-                          autoCorrect="on"
-                          autoCapitalize="sentences"
-                          value={editLevelNote}
-                          onChange={(e) => setEditLevelNote(e.target.value)}
-                          placeholder="Optional observation / note..."
-                          className="w-full px-2.5 py-1 text-xs bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
-                        />
-                      </div>
+                      {renderCopyTargetChips(editDraft.targetTimeframes, (targetTf) => {
+                        const nextTargets = editDraft.targetTimeframes.includes(targetTf)
+                          ? editDraft.targetTimeframes.filter((t) => t !== targetTf)
+                          : [...editDraft.targetTimeframes, targetTf];
+                        setEditDraftsByKey((prev) => ({
+                          ...prev,
+                          [key]: {
+                            ...(prev[key] || {}),
+                            [entryId]: { ...editDraft, targetTimeframes: nextTargets },
+                          },
+                        }));
+                        if (isEditDupConflict) setDuplicateConflictPrompt(null);
+                      })}
                     </div>
+
+                    {isEditDupConflict && duplicateConflictPrompt && (
+                      <div
+                        data-testid={`level-copy-conflict-${timeframe}-${key}`}
+                        className="p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-[11px] space-y-1.5"
+                      >
+                        <div className="text-amber-900 dark:text-amber-200 font-medium">
+                          Matching level already exists in{' '}
+                          {duplicateConflictPrompt.duplicateTfs
+                            .map((t) => getTimeframeDisplayLabel(t))
+                            .join(', ')}
+                          .
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitEditLevel(key, entryId, duplicateConflictPrompt.nonDuplicateTfs)
+                            }
+                            className="px-2 py-1 rounded bg-emerald-theme text-white font-semibold cursor-pointer"
+                          >
+                            Skip duplicates
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              commitEditLevel(key, entryId, [
+                                ...duplicateConflictPrompt.nonDuplicateTfs,
+                                ...duplicateConflictPrompt.duplicateTfs,
+                              ])
+                            }
+                            className="px-2 py-1 rounded bg-amber-600 text-white font-semibold cursor-pointer"
+                          >
+                            Add anyway
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDuplicateConflictPrompt(null)}
+                            className="px-2 py-1 text-app-secondary hover:text-app-main cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-end gap-2 pt-1">
                       <button
                         type="button"
@@ -527,7 +866,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={handleCancelEditLevel}
+                        onClick={() => handleCancelEditLevel(key, entryId)}
                         className="px-2.5 py-1 text-xs text-app-secondary hover:text-app-main hover:bg-app-field rounded transition-colors cursor-pointer"
                       >
                         Cancel
@@ -572,7 +911,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                       <>
                         <button
                           type="button"
-                          onClick={() => handleStartEditLevel(entry)}
+                          onClick={() => handleStartEditLevel(key, entry)}
                           className="inline-flex items-center gap-1 px-2 py-0.5 text-xs text-app-secondary hover:text-app-main hover:bg-app-field rounded transition-colors cursor-pointer"
                           title="Edit level"
                         >
@@ -615,38 +954,100 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
         )}
 
         {/* Inline Add Editor for new entry */}
-        {isAdding && (
+        {isAdding && addDraft && (
           <div className="mt-2 p-2.5 rounded bg-emerald-50/30 dark:bg-emerald-950/20 border border-emerald-500/40 space-y-2">
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-start gap-2">
               <div className="flex-1">
                 <label className="block text-[10px] font-semibold uppercase text-app-secondary mb-0.5">
                   Price or range (exact)
                 </label>
                 <input
+                  ref={(el) => {
+                    addInputRefs.current[key] = el;
+                  }}
                   type="text"
-                  value={newLevelPrice}
-                  onChange={(e) => setNewLevelPrice(e.target.value)}
+                  data-testid={`level-add-input-${timeframe}-${key}`}
+                  value={addDraft.price}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setAddDraftsByKey((prev) => ({
+                      ...prev,
+                      [key]: { ...addDraft, price: val },
+                    }));
+                    if (
+                      duplicateConflictPrompt?.mode === 'add' &&
+                      duplicateConflictPrompt.key === key
+                    ) {
+                      setDuplicateConflictPrompt(null);
+                    }
+                  }}
                   placeholder="e.g. 2685.50 or 2685.50 - 2690.00"
                   className="w-full px-2.5 py-1 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
-                  autoFocus
                 />
               </div>
-              <div className="flex-1">
-                <label className="block text-[10px] font-semibold uppercase text-app-secondary mb-0.5">
-                  Optional notes
-                </label>
-                <input
-                  type="text"
-                  spellCheck
-                  autoCorrect="on"
-                  autoCapitalize="sentences"
-                  value={newLevelNote}
-                  onChange={(e) => setNewLevelNote(e.target.value)}
-                  placeholder="Optional observation / note..."
-                  className="w-full px-2.5 py-1 text-xs bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
-                />
-              </div>
+              {renderCopyTargetChips(addDraft.targetTimeframes, (targetTf) => {
+                const nextTargets = addDraft.targetTimeframes.includes(targetTf)
+                  ? addDraft.targetTimeframes.filter((t) => t !== targetTf)
+                  : [...addDraft.targetTimeframes, targetTf];
+                setAddDraftsByKey((prev) => ({
+                  ...prev,
+                  [key]: { ...addDraft, targetTimeframes: nextTargets },
+                }));
+                if (
+                  duplicateConflictPrompt?.mode === 'add' &&
+                  duplicateConflictPrompt.key === key
+                ) {
+                  setDuplicateConflictPrompt(null);
+                }
+              })}
             </div>
+
+            {duplicateConflictPrompt?.mode === 'add' &&
+              duplicateConflictPrompt.key === key && (
+                <div
+                  data-testid={`level-copy-conflict-${timeframe}-${key}`}
+                  className="p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-[11px] space-y-1.5"
+                >
+                  <div className="text-amber-900 dark:text-amber-200 font-medium">
+                    Matching level already exists in{' '}
+                    {duplicateConflictPrompt.duplicateTfs
+                      .map((t) => getTimeframeDisplayLabel(t))
+                      .join(', ')}
+                    .
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        commitNewLevel(key, duplicateConflictPrompt.nonDuplicateTfs)
+                      }
+                      className="px-2 py-1 rounded bg-emerald-theme text-white font-semibold cursor-pointer"
+                    >
+                      Skip duplicates
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        commitNewLevel(key, [
+                          ...duplicateConflictPrompt.nonDuplicateTfs,
+                          ...duplicateConflictPrompt.duplicateTfs,
+                        ])
+                      }
+                      className="px-2 py-1 rounded bg-amber-600 text-white font-semibold cursor-pointer"
+                    >
+                      Add anyway
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDuplicateConflictPrompt(null)}
+                      className="px-2 py-1 text-app-secondary hover:text-app-main cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
@@ -657,7 +1058,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleCancelAddLevel}
+                onClick={() => handleCancelAddLevel(key)}
                 className="px-2.5 py-1 text-xs text-app-secondary hover:text-app-main hover:bg-app-field rounded transition-colors cursor-pointer"
               >
                 Cancel
@@ -956,13 +1357,18 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
               <label className="block text-xs font-semibold text-app-main uppercase tracking-wider mb-1.5">
                 Previous Month Levels (PMH / PML)
               </label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {deepVis?.pmh !== false && (
-                  <div>
-                    <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                      PMH (Previous Month High)
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor={`tf-${timeframe}-pmh`}
+                      title="PMH (Previous Month High)"
+                      className="w-10 shrink-0 text-[11px] font-semibold text-app-secondary whitespace-nowrap"
+                    >
+                      PMH
                     </label>
                     <input
+                      id={`tf-${timeframe}-pmh`}
                       type="text"
                       inputMode="decimal"
                       value={data.pmh ?? ''}
@@ -970,16 +1376,21 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                         onUpdateField((prev) => ({ ...prev, pmh: e.target.value }))
                       }
                       placeholder="e.g. 2685.50"
-                      className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
                     />
                   </div>
                 )}
                 {deepVis?.pml !== false && (
-                  <div>
-                    <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                      PML (Previous Month Low)
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor={`tf-${timeframe}-pml`}
+                      title="PML (Previous Month Low)"
+                      className="w-10 shrink-0 text-[11px] font-semibold text-app-secondary whitespace-nowrap"
+                    >
+                      PML
                     </label>
                     <input
+                      id={`tf-${timeframe}-pml`}
                       type="text"
                       inputMode="decimal"
                       value={data.pml ?? ''}
@@ -987,7 +1398,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                         onUpdateField((prev) => ({ ...prev, pml: e.target.value }))
                       }
                       placeholder="e.g. 2530.00"
-                      className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
                     />
                   </div>
                 )}
@@ -1000,13 +1411,18 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
               <label className="block text-xs font-semibold text-app-main uppercase tracking-wider mb-1.5">
                 Previous Week Levels (PWH / PWL)
               </label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {deepVis?.pwh !== false && (
-                  <div>
-                    <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                      PWH (Previous Week High)
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor={`tf-${timeframe}-pwh`}
+                      title="PWH (Previous Week High)"
+                      className="w-10 shrink-0 text-[11px] font-semibold text-app-secondary whitespace-nowrap"
+                    >
+                      PWH
                     </label>
                     <input
+                      id={`tf-${timeframe}-pwh`}
                       type="text"
                       inputMode="decimal"
                       value={data.pwh ?? ''}
@@ -1014,16 +1430,21 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                         onUpdateField((prev) => ({ ...prev, pwh: e.target.value }))
                       }
                       placeholder="e.g. 2650.50"
-                      className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
                     />
                   </div>
                 )}
                 {deepVis?.pwl !== false && (
-                  <div>
-                    <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                      PWL (Previous Week Low)
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor={`tf-${timeframe}-pwl`}
+                      title="PWL (Previous Week Low)"
+                      className="w-10 shrink-0 text-[11px] font-semibold text-app-secondary whitespace-nowrap"
+                    >
+                      PWL
                     </label>
                     <input
+                      id={`tf-${timeframe}-pwl`}
                       type="text"
                       inputMode="decimal"
                       value={data.pwl ?? ''}
@@ -1031,7 +1452,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                         onUpdateField((prev) => ({ ...prev, pwl: e.target.value }))
                       }
                       placeholder="e.g. 2580.20"
-                      className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
                     />
                   </div>
                 )}
@@ -1044,13 +1465,18 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
               <label className="block text-xs font-semibold text-app-main uppercase tracking-wider mb-1.5">
                 Previous Day Levels (PDH / PDL)
               </label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {deepVis?.pdh !== false && (
-                  <div>
-                    <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                      PDH (Previous Day High)
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor={`tf-${timeframe}-pdh`}
+                      title="PDH (Previous Day High)"
+                      className="w-10 shrink-0 text-[11px] font-semibold text-app-secondary whitespace-nowrap"
+                    >
+                      PDH
                     </label>
                     <input
+                      id={`tf-${timeframe}-pdh`}
                       type="text"
                       inputMode="decimal"
                       value={data.pdh ?? ''}
@@ -1058,16 +1484,21 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                         onUpdateField((prev) => ({ ...prev, pdh: e.target.value }))
                       }
                       placeholder="e.g. 2635.80"
-                      className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
                     />
                   </div>
                 )}
                 {deepVis?.pdl !== false && (
-                  <div>
-                    <label className="block text-[11px] font-medium text-app-secondary mb-1">
-                      PDL (Previous Day Low)
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor={`tf-${timeframe}-pdl`}
+                      title="PDL (Previous Day Low)"
+                      className="w-10 shrink-0 text-[11px] font-semibold text-app-secondary whitespace-nowrap"
+                    >
+                      PDL
                     </label>
                     <input
+                      id={`tf-${timeframe}-pdl`}
                       type="text"
                       inputMode="decimal"
                       value={data.pdl ?? ''}
@@ -1075,7 +1506,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                         onUpdateField((prev) => ({ ...prev, pdl: e.target.value }))
                       }
                       placeholder="e.g. 2605.10"
-                      className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
                     />
                   </div>
                 )}
@@ -1084,11 +1515,13 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
           )}
 
           {/* 3, 4, 5. Swing, Internal & Fractal Structure Columns */}
-          <div className="py-4 space-y-2.5">
-            <p className="text-[11px] text-app-secondary">
-              Structure events are user-recorded: Swing BOS marks continuation and MSS marks a candle-close reversal; Internal tracks iBOS/MSS; Fractal (CHoCH) tracks character shifts.
-            </p>
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <div className="py-3 sm:py-4 space-y-2.5">
+            {showExplanations && (
+              <p className="text-[11px] text-app-secondary">
+                Structure events are user-recorded: Swing BOS marks continuation and MSS marks a candle-close reversal; Internal tracks iBOS/MSS; Fractal (CHoCH) tracks character shifts.
+              </p>
+            )}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 sm:gap-4">
               {/* 3. SWING Structure */}
               {deepVis?.swingStructure !== false && (
                 <div data-testid={`tf-deep-${timeframe}-swing`}>
@@ -1102,6 +1535,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                     history={data.swing.history}
                     showTrackingControls={deepVis?.structureTrackingControls !== false}
                     showHistory={deepVis?.structureHistory !== false}
+                    showExplanations={showExplanations}
                     onChange={(updated) =>
                       updateWithAutoBias((prev) => ({
                         ...prev,
@@ -1132,6 +1566,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                   history={data.internal.history}
                   showTrackingControls={deepVis?.structureTrackingControls !== false}
                   showHistory={deepVis?.structureHistory !== false}
+                  showExplanations={showExplanations}
                   fractalDirection={data.fractal.direction}
                   fractalLevel={data.fractal.fractalBosAt}
                   onChange={(updated) =>
@@ -1283,9 +1718,11 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                         </div>
                       )}
                     </div>
-                    <div className="text-[10px] text-app-secondary font-normal">
-                      Sub-Internal CHoCH · Confirmations are user-recorded
-                    </div>
+                    {showExplanations && (
+                      <div className="text-[10px] text-app-secondary font-normal">
+                        Sub-Internal CHoCH · Confirmations are user-recorded
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-2">
@@ -1310,7 +1747,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                                   },
                                 }))
                               }
-                              className={`py-1.5 min-h-[36px] text-xs rounded border transition-colors cursor-pointer ${
+                              className={`py-1.5 px-1 sm:px-1.5 min-h-[36px] text-[11px] sm:text-xs rounded border transition-colors text-center truncate cursor-pointer ${
                                 isSel
                                   ? dir === 'Bullish'
                                     ? 'bg-emerald-pale text-bullish border-emerald-500 font-semibold'
@@ -1459,37 +1896,8 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                       </div>
                     )}
 
-                    {/* Fractal (CHoCH) Optional Interpretation -> Pullback / Main Trend -> Relative to Swing */}
+                    {/* Pullback / Main Trend relative to Swing (stored fractal.interpretation remains intact) */}
                     <div className="pt-2 border-t border-app space-y-2">
-                      <div>
-                        <label
-                          htmlFor={`fractal-interp-${timeframe}`}
-                          className="block text-[11px] font-medium text-app-secondary mb-1"
-                        >
-                          Fractal Interpretation (Optional)
-                        </label>
-                        <textarea
-                          id={`fractal-interp-${timeframe}`}
-                          data-testid={`fractal-interpretation-${timeframe}`}
-                          rows={2}
-                          spellCheck
-                          autoCorrect="on"
-                          autoCapitalize="sentences"
-                          value={data.fractal.interpretation || ''}
-                          onChange={(e) =>
-                            onUpdateField((prev) => ({
-                              ...prev,
-                              fractal: {
-                                ...prev.fractal,
-                                interpretation: e.target.value,
-                              },
-                            }))
-                          }
-                          placeholder="Optional note on whether this CHoCH marks a pullback or aligns with Swing..."
-                          className="w-full px-2.5 py-1.5 text-xs bg-app-field border border-app rounded text-app-main focus:outline-hidden focus:border-emerald-600 focus:bg-app-main resize-y"
-                        />
-                      </div>
-
                       <div className="space-y-1.5">
                         <div className="grid grid-cols-2 gap-1.5">
                           {(
@@ -1514,7 +1922,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                                     },
                                   }))
                                 }
-                                className={`py-1.5 px-2 min-h-[36px] text-xs rounded border transition-colors cursor-pointer ${
+                                className={`py-1.5 px-1.5 sm:px-2 min-h-[36px] text-[11px] sm:text-xs rounded border transition-colors text-center truncate cursor-pointer ${
                                   isSel
                                     ? 'bg-emerald-pale text-bullish border-emerald-500 font-semibold'
                                     : 'border-app text-app-secondary hover:bg-app-field'
@@ -1525,9 +1933,11 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                             );
                           })}
                         </div>
-                        <div className="text-[11px] font-medium text-app-secondary">
-                          Relative to this timeframe&apos;s Swing.
-                        </div>
+                        {showExplanations && (
+                          <div className="text-[11px] font-medium text-app-secondary">
+                            Relative to this timeframe&apos;s Swing.
+                          </div>
+                        )}
                       </div>
 
                       {contradictionNotice && (
@@ -1809,19 +2219,22 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
 
           {/* Bottom action bar: Clean single primary row (Save Deep Analysis | Cancel | Collapse [ChevronUp]) + separated Reset */}
           <div className="pt-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 flex-wrap">
+            <div
+              data-testid={`tf-deep-actions-${timeframe}`}
+              className="flex items-center justify-between gap-1.5 sm:gap-2 flex-nowrap"
+            >
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-nowrap min-w-0">
                 <button
                   type="button"
                   onClick={handleSaveTimeframe}
                   disabled={isSavingDeep}
                   aria-label={`Save ${timeframe} Deep Analysis`}
-                  className="inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 min-h-[44px] text-xs font-semibold text-white bg-emerald-theme bg-emerald-theme-hover rounded-md shadow-2xs transition-colors cursor-pointer disabled:opacity-50"
+                  className="inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-2 min-h-[44px] text-[11px] sm:text-xs font-semibold text-white bg-emerald-theme bg-emerald-theme-hover rounded-md shadow-2xs transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   {isSavingDeep ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
                   ) : (
-                    <Check className="w-3.5 h-3.5" />
+                    <Check className="w-3.5 h-3.5 shrink-0" />
                   )}
                   <span>{isSavingDeep ? 'Saving...' : 'Save Deep Analysis'}</span>
                 </button>
@@ -1831,7 +2244,7 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                   onClick={handleRequestCancelDeep}
                   disabled={isSavingDeep}
                   aria-label={`Cancel ${timeframe} Deep Analysis edits`}
-                  className="inline-flex items-center justify-center px-3 py-2 min-h-[44px] text-xs font-medium text-app-secondary hover:text-app-main bg-app-field border border-app hover:bg-app-secondary rounded-md transition-colors cursor-pointer"
+                  className="inline-flex items-center justify-center px-2.5 sm:px-3 py-2 min-h-[44px] text-[11px] sm:text-xs font-medium text-app-secondary hover:text-app-main bg-app-field border border-app hover:bg-app-secondary rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
                   Cancel
                 </button>
@@ -1841,10 +2254,10 @@ export const TimeframeSection: React.FC<TimeframeSectionProps> = ({
                 type="button"
                 onClick={onToggleExpand}
                 aria-label={`Collapse ${timeframe} Deep Analysis`}
-                className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[44px] text-xs font-medium text-app-secondary hover:text-app-main bg-app-field border border-app hover:bg-slate-200 dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer shrink-0 ml-auto"
+                className="inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-2 min-h-[44px] text-[11px] sm:text-xs font-medium text-app-secondary hover:text-app-main bg-app-field border border-app hover:bg-slate-200 dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ml-auto"
               >
                 <span>Collapse</span>
-                <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                <ChevronUp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               </button>
             </div>
 

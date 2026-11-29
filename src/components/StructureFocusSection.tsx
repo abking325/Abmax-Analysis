@@ -35,6 +35,7 @@ interface StructureFocusSectionProps {
   reportSessionKey: string;
   onUpdateFocusConfig: (updater: (prev: StructureFocusConfig) => StructureFocusConfig) => void;
   onNavigateToField: (tf: TimeframeId, field: 'swing' | 'internal' | 'fractal') => void;
+  showExplanations?: boolean;
 }
 
 function renderDirectionCell(
@@ -82,6 +83,7 @@ export const StructureFocusSection: React.FC<StructureFocusSectionProps> = ({
   reportSessionKey,
   onUpdateFocusConfig,
   onNavigateToField,
+  showExplanations = false,
 }) => {
   const [isOpen, setIsOpen] = useState<boolean>(defaultOpen);
   const [isSelectorOpen, setIsSelectorOpen] = useState<boolean>(false);
@@ -387,9 +389,11 @@ export const StructureFocusSection: React.FC<StructureFocusSectionProps> = ({
 
           {isSelectorOpen && (
             <div className="p-2.5 rounded border border-app bg-app-main space-y-2">
-              <div className="text-[11px] text-app-secondary">
-                Select additional focus timeframes for your table (does not alter Overall Alignment or editor visibility):
-              </div>
+              {showExplanations && (
+                <div className="text-[11px] text-app-secondary">
+                  Select additional focus timeframes for your table (does not alter Overall Alignment or editor visibility):
+                </div>
+              )}
               <div className="flex flex-wrap gap-1.5">
                 {ALL_TIMEFRAME_ORDER.map((tf) => {
                   const isPrimary =

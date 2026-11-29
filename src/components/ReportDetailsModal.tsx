@@ -1658,31 +1658,68 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                               )}
 
                               {/* Validity & Execution controls */}
-                              {onUpdateReport && (
+                              {onUpdateReport && (() => {
+                                const isOlderThan24h =
+                                  typeof report.createdAt === 'number' &&
+                                  Number.isFinite(report.createdAt) &&
+                                  Date.now() - report.createdAt > 24 * 60 * 60 * 1000;
+                                return (
                                 <div className="relative flex flex-wrap items-center gap-3 pt-2 border-t border-app/60">
-                                  <div className="flex items-center gap-1 flex-wrap">
-                                    <span className="text-[10px] font-semibold uppercase tracking-wider text-app-secondary mr-1">
-                                      Validity:
-                                    </span>
-                                    {(['Not reviewed', 'Valid', 'Invalid'] as ScenarioValidity[]).map((valOpt) => (
-                                      <button
-                                        key={valOpt}
-                                        type="button"
-                                        onClick={() => handleSetScenarioValidity(sc, valOpt)}
-                                        className={`px-2 py-1 min-h-[30px] text-[10px] font-semibold rounded border transition-colors cursor-pointer ${
-                                          meta.validity === valOpt
-                                            ? valOpt === 'Valid'
-                                              ? 'bg-emerald-600 text-white border-emerald-600'
-                                              : valOpt === 'Invalid'
-                                              ? 'bg-rose-600 text-white border-rose-600'
-                                              : 'bg-slate-700 text-white border-slate-700'
-                                            : 'bg-app-main text-app-secondary border-app hover:text-app-main'
+                                  {isOlderThan24h ? (
+                                    <div
+                                      data-testid={`older-report-validity-lock-${sc.id}`}
+                                      className="flex items-center gap-2 flex-wrap"
+                                    >
+                                      <span className="text-[10px] font-semibold uppercase tracking-wider text-app-secondary">
+                                        Validity:
+                                      </span>
+                                      <span
+                                        className={`px-2 py-0.5 text-[10px] font-semibold rounded border ${
+                                          meta.validity === 'Valid'
+                                            ? 'bg-emerald-600 text-white border-emerald-600'
+                                            : meta.validity === 'Invalid'
+                                            ? 'bg-rose-600 text-white border-rose-600'
+                                            : 'bg-slate-700 text-white border-slate-700'
                                         }`}
                                       >
-                                        {valOpt}
+                                        {meta.validity}
+                                      </span>
+                                      <span className="text-[10px] text-app-secondary">
+                                        Older than 24h — use Review Scenario or Modify Report to re-evaluate.
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setIsEditScenariosOpen(true)}
+                                        className="px-2 py-1 min-h-[28px] text-[10px] font-semibold rounded border border-emerald-500/40 bg-emerald-pale text-emerald-theme hover:opacity-90 cursor-pointer"
+                                      >
+                                        Review Scenario
                                       </button>
-                                    ))}
-                                  </div>
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      <span className="text-[10px] font-semibold uppercase tracking-wider text-app-secondary mr-1">
+                                        Validity:
+                                      </span>
+                                      {(['Not reviewed', 'Valid', 'Invalid'] as ScenarioValidity[]).map((valOpt) => (
+                                        <button
+                                          key={valOpt}
+                                          type="button"
+                                          onClick={() => handleSetScenarioValidity(sc, valOpt)}
+                                          className={`px-2 py-1 min-h-[30px] text-[10px] font-semibold rounded border transition-colors cursor-pointer ${
+                                            meta.validity === valOpt
+                                              ? valOpt === 'Valid'
+                                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                                : valOpt === 'Invalid'
+                                                ? 'bg-rose-600 text-white border-rose-600'
+                                                : 'bg-slate-700 text-white border-slate-700'
+                                              : 'bg-app-main text-app-secondary border-app hover:text-app-main'
+                                          }`}
+                                        >
+                                          {valOpt}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
 
                                   {isValid && (
                                     <div className="flex items-center gap-1 flex-wrap">
@@ -1740,7 +1777,8 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
                                     </div>
                                   )}
                                 </div>
-                              )}
+                                );
+                              })()}
 
                               {/* Actions inside each scenario box: Record/View Trade, Copy into Live */}
                               <div className="relative flex items-center justify-between pt-2 border-t border-app/60 flex-wrap gap-2">
@@ -2368,6 +2406,7 @@ export const ReportDetailsModal: React.FC<ReportDetailsModalProps> = ({
             isOpen={isEditScenariosOpen}
             onClose={() => setIsEditScenariosOpen(false)}
             scenarios={report.scenarios || []}
+            retailStrategies={report.retailStrategies || []}
             userId={user?.id}
             scenarioView={activeScenarioView}
             onSave={async (scns) => {

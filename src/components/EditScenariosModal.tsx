@@ -3,6 +3,7 @@ import { X, Plus, Trash2, AlertCircle } from 'lucide-react';
 import {
   normalizeScenarioMeta,
   PlannedScenario,
+  RetailStrategyEntry,
   SCENARIO_GRADE_OPTIONS,
   ScenarioDisplayView,
   ScenarioGrade,
@@ -21,6 +22,7 @@ interface EditScenariosModalProps {
   onSave: (scenarios: PlannedScenario[]) => Promise<void>;
   userId?: string | null;
   scenarioView?: ScenarioDisplayView;
+  retailStrategies?: RetailStrategyEntry[];
 }
 
 export const EditScenariosModal: React.FC<EditScenariosModalProps> = ({
@@ -30,6 +32,7 @@ export const EditScenariosModal: React.FC<EditScenariosModalProps> = ({
   onSave,
   userId,
   scenarioView = 'classic',
+  retailStrategies = [],
 }) => {
   const [moreDetailsMap, setMoreDetailsMap] = useState<Record<string, boolean>>({});
   const [scenarios, setScenarios] = useState<PlannedScenario[]>(() =>
@@ -305,10 +308,19 @@ export const EditScenariosModal: React.FC<EditScenariosModalProps> = ({
                         compact
                         userId={userId}
                         strategyId={s.strategyId}
+                        retailStrategyId={s.retailStrategyId}
+                        strategySourceType={s.strategySourceType}
                         strategy={s.strategy}
                         strategySnapshot={s.strategySnapshot}
-                        onChange={({ strategyId, strategy, strategySnapshot }) =>
-                          handleUpdate(s.id, { strategyId, strategy, strategySnapshot })
+                        retailStrategies={retailStrategies}
+                        onChange={({ strategyId, retailStrategyId, strategySourceType, strategy, strategySnapshot }) =>
+                          handleUpdate(s.id, {
+                            strategyId,
+                            retailStrategyId,
+                            strategySourceType,
+                            strategy,
+                            strategySnapshot,
+                          })
                         }
                         hasExistingTargetContent={Boolean(
                           s.description.trim() ||

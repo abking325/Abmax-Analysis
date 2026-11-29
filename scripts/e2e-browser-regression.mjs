@@ -1183,15 +1183,17 @@ async function run() {
     await upgradePage.getByRole('button', { name: /^Month$/i }).click();
     await upgradePage.waitForTimeout(150);
 
-    // Verify Calendar grid uses grammar labels & hides scenarios by default while showing analysis count
+    // Verify Vertical Agenda Calendar List uses grammar labels & hides scenarios by default while showing analysis count
+    await upgradePage.locator('[data-testid="calendar-agenda-list"]').waitFor({ state: 'visible' });
     const activeCalCell = upgradePage.locator('[data-testid="calendar-cell-analysis-count"]:has-text("analysis"), [data-testid="calendar-cell-analysis-count"]:has-text("analyses")').first();
     await activeCalCell.waitFor({ state: 'visible' });
     assert(
-      (await upgradePage.locator('[data-testid="calendar-cell-scenario-count"]').count()) === 0,
-      'Calendar Month grid renders clean neutral cells with grammar counts and Scenario count OFF by default'
+      (await upgradePage.locator('[data-testid="calendar-agenda-list"]').count()) === 1 &&
+        (await upgradePage.locator('[data-testid="calendar-cell-scenario-count"]').count()) === 0,
+      'Calendar Month vertical agenda list renders clean rows with grammar counts and Scenario count OFF by default'
     );
 
-    // Click an active day cell -> Opens Dedicated Selected-Day Detail Page -> Back to Calendar restores grid
+    // Click an active agenda row -> Opens Dedicated Selected-Day Detail Page -> Back to Calendar restores agenda list
     await activeCalCell.locator('xpath=ancestor::button[1]').click();
     const dayDetailPage = upgradePage.locator('[data-testid="calendar-day-detail-page"]');
     await dayDetailPage.waitFor({ state: 'visible' });
@@ -1609,7 +1611,6 @@ async function run() {
     await tf4h.locator('[data-testid="tf-deep-4H-fractal"]').getByRole('button', { name: /^Bearish$/ }).click();
     await tf4h.locator('[data-testid="tf-deep-4H-fractal"]').getByRole('button', { name: /^Confirmed$/ }).click();
     await tf4h.locator('[data-testid="fractal-relation-4H-main_trend"]').click();
-    await tf4h.locator('[data-testid="fractal-interpretation-4H"]').fill('Bearish CHoCH points with 4H Swing inside Bullish internal pullback.');
 
     const singleWithinText = await sfPage.locator('[data-testid="structure-focus-within-tf"]').innerText();
     assert(
@@ -1765,7 +1766,6 @@ async function run() {
       'Fractal Swing vs Fractal toggle button can be cleared cleanly by clicking again'
     );
     await tf4h.locator('[data-testid="fractal-relation-4H-main_trend"]').click();
-    await tf4h.locator('[data-testid="fractal-interpretation-4H"]').fill('4H Fractal CHoCH confirms Bullish main trend intent.');
     await sfPage.locator('[data-testid="tf-deep-4H-fractal"]').scrollIntoViewIfNeeded();
     await sfPage.screenshot({
       path: path.join(artifactShotDir, 'e2e_6_fractal_controls.png'),
@@ -1821,6 +1821,9 @@ async function run() {
     await sfPage.locator('div[role="dialog"][aria-label="Navigation Menu"] button:has-text("Settings")').click();
     const sfSettings = sfPage.getByRole('dialog', { name: /^Settings$/i });
     await sfSettings.getByRole('button', { name: /Display & Alerts/i }).click();
+    const explToggle = sfSettings.locator('[data-testid="toggle-show-analysis-explanations"]');
+    await explToggle.waitFor({ state: 'visible' });
+    assert(!(await explToggle.isChecked()), 'Show analysis explanations setting defaults to OFF');
     await sfSettings.locator('[data-testid="toggle-open-structure-focus-default"]').click();
     await sfSettings.locator('[data-testid="toggle-show-structure-focus"]').click();
     await sfSettings.getByRole('button', { name: /^Done$/i }).click();
@@ -2021,6 +2024,195 @@ async function run() {
     await ocrImp.getByRole('button', { name: /Close import dialog/i }).click().catch(() => {});
     await ocrPage.close();
     await ocrCtx.close();
+
+    // =========================================================================
+    // SUITE H: Compact Workflow Polish & Audit Verification (360px single-row,
+    //          same-row ref levels, Overall Notes last, copy+cancel rollback,
+    //          Support -> Demand -> Support preservation)
+    // =========================================================================
+    const auditCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const auditPage = await auditCtx.newPage();
+    auditPage.setDefaultTimeout(10000);
+    auditPage.on('pageerror', (err) => {
+      console.error('[PAGEERROR auditPage]', err.message);
+      pageErrors.push(`auditPage: ${err.message}`);
+    });
+    await auditPage.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await dismissSplash(auditPage);
+
+    await auditPage.getByRole('button', { name: /Start Analysis/i }).click();
+    await auditPage.locator('[data-testid="analysis-metadata-section"]').waitFor({ state: 'visible' });
+
+    // 1. Verify section order: Metadata -> Structure Focus -> Overall Alignment, and Overall Notes is AFTER Planned Scenarios
+    const sectionOrderCheck = await auditPage.evaluate(() => {
+      const meta = document.querySelector('[data-testid="analysis-metadata-section"]');
+      const sf = document.querySelector('[data-testid="structure-focus-section"]');
+      const overallNotes = document.querySelector('[data-testid="analysis-overall-notes-section"]');
+      const headings = Array.from(document.querySelectorAll('h2, h3, label, span'));
+      const plannedHeading = headings.find((el) => el.textContent?.trim() === 'Planned Scenarios');
+      const alignHeading = headings.find((el) => el.textContent?.trim() === 'Overall Alignment');
+      if (!meta || !sf || !overallNotes || !plannedHeading || !alignHeading) {
+        return {
+          ok: false,
+          reason: 'missing element',
+          hasMeta: Boolean(meta),
+          hasSf: Boolean(sf),
+          hasOverallNotes: Boolean(overallNotes),
+          hasPlanned: Boolean(plannedHeading),
+          hasAlign: Boolean(alignHeading),
+        };
+      }
+      const isBefore = (a, b) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+      return {
+        ok: isBefore(meta, sf) && isBefore(sf, alignHeading) && isBefore(plannedHeading, overallNotes),
+        metaBeforeSf: isBefore(meta, sf),
+        sfBeforeAlign: isBefore(sf, alignHeading),
+        plannedBeforeOverallNotes: isBefore(plannedHeading, overallNotes),
+      };
+    });
+    assert(
+      sectionOrderCheck.ok,
+      `Analysis layout order verified (Metadata -> Structure Focus -> Alignment; Planned Scenarios -> Overall Notes): ${JSON.stringify(sectionOrderCheck)}`
+    );
+
+    await auditPage.locator('[data-testid="analysis-overall-notes-section"]').scrollIntoViewIfNeeded();
+    await auditPage.waitForTimeout(150);
+    await auditPage.screenshot({
+      path: path.join(artifactShotDir, 'e2e_audit_overall_notes_last.png'),
+      fullPage: false,
+    });
+
+    // 2. Expand Monthly Deep Analysis -> Support -> Demand -> Support + Copy Level + Cancel rollback
+    await auditPage.evaluate(() => window.scrollTo(0, 0));
+    await auditPage.locator('button[aria-label="Expand Monthly Deep Analysis"]:visible').click();
+    const monthlySec = auditPage.locator('#section-Monthly');
+    await monthlySec.locator('#tf-Monthly-pmh').waitFor({ state: 'visible' });
+
+    // Verify Support -> Demand -> Support preserves unfinished draft input
+    await monthlySec.getByRole('button', { name: /^Add Support$/i }).click();
+    const supInput = monthlySec.locator('[data-testid="level-add-input-Monthly-supportLevels"]');
+    await supInput.fill('2610.50');
+
+    await monthlySec.getByRole('button', { name: /^Add Demand$/i }).click();
+    const demInput = monthlySec.locator('[data-testid="level-add-input-Monthly-demandLevels"]');
+    await demInput.fill('2605.00');
+    assert(
+      (await supInput.inputValue()) === '2610.50',
+      'Opening Demand add editor preserves unfinished Support draft value (2610.50)'
+    );
+
+    // Select '4H' under Demand's "Also add to", Save Demand level, confirm 4H has 2605.00, then Cancel Monthly -> 4H rolled back
+    const demForm = demInput.locator('xpath=ancestor::div[contains(@class, "space-y-2")][1]');
+    await demForm.getByRole('button', { name: /^4H$/ }).click();
+    await demForm.getByRole('button', { name: /^Save$/i }).click();
+    await auditPage.waitForTimeout(200);
+
+    await auditPage.locator('button[aria-label="Expand 4H Deep Analysis"]:visible').click();
+    assert(
+      (await auditPage.locator('#section-4H').innerText()).includes('2605.00'),
+      'Also add to copied Demand level (2605.00) from Monthly into 4H'
+    );
+    await auditPage.locator('button[aria-label="Collapse 4H Deep Analysis"]:visible').first().click();
+
+    await monthlySec.locator('button[aria-label="Cancel Monthly Deep Analysis edits"]').click();
+    await monthlySec.getByRole('button', { name: /^Discard changes$/i }).click();
+    await auditPage.waitForTimeout(250);
+    assert(
+      !(await auditPage.locator('#section-4H').innerText()).includes('2605.00'),
+      'Cancelling parent Monthly Deep Analysis removes copied Demand level (2605.00) from 4H cleanly'
+    );
+
+    // 3. Re-expand Monthly & switch to 360x780 mobile: verify same-row ref inputs + single-row Save/Cancel/Collapse
+    await auditPage.setViewportSize({ width: 360, height: 780 });
+    await auditPage.locator('button[aria-label="Expand Monthly Deep Analysis"]:visible').click();
+    await monthlySec.locator('#tf-Monthly-pmh').waitFor({ state: 'visible' });
+    await auditPage.waitForTimeout(150);
+
+    const sameRowCheck = await auditPage.evaluate(() => {
+      const checkPair = (labelText, forId) => {
+        const lbl = forId
+          ? document.querySelector(`label[for="${forId}"]`)
+          : Array.from(document.querySelectorAll('#section-Monthly label')).find(
+              (el) => el.textContent?.trim() === labelText
+            );
+        if (!lbl) return { labelText, ok: false, reason: 'label not found' };
+        const inp = forId
+          ? document.getElementById(forId)
+          : lbl.parentElement?.querySelector('input');
+        if (!inp) return { labelText, ok: false, reason: 'input not found' };
+        const lr = lbl.getBoundingClientRect();
+        const ir = inp.getBoundingClientRect();
+        const lMidY = lr.top + lr.height / 2;
+        const iMidY = ir.top + ir.height / 2;
+        return {
+          labelText,
+          ok: Math.abs(lMidY - iMidY) <= 8 && ir.left >= lr.right - 2 && ir.right <= window.innerWidth,
+          yDiff: Math.round(Math.abs(lMidY - iMidY)),
+          labelRight: Math.round(lr.right),
+          inputLeft: Math.round(ir.left),
+          inputRight: Math.round(ir.right),
+        };
+      };
+      return [
+        checkPair('PMH', 'tf-Monthly-pmh'),
+        checkPair('PML', 'tf-Monthly-pml'),
+        checkPair('Swing High', null),
+        checkPair('Swing Low', null),
+        checkPair('BOS At', null),
+        checkPair('Internal High', null),
+        checkPair('Internal Low', null),
+        checkPair('iBOS At', null),
+        checkPair('Fractal BOS At', null),
+      ];
+    });
+    assert(
+      sameRowCheck.every((item) => item.ok),
+      `All reference-level labels and inputs sit on the same row at 360px mobile: ${JSON.stringify(sameRowCheck)}`
+    );
+
+    await monthlySec.locator('#tf-Monthly-pmh').scrollIntoViewIfNeeded();
+    await auditPage.waitForTimeout(150);
+    await auditPage.screenshot({
+      path: path.join(artifactShotDir, 'e2e_audit_ref_levels_row.png'),
+      fullPage: false,
+    });
+
+    const singleRowActionsCheck = await auditPage.evaluate(() => {
+      const container = document.querySelector('[data-testid="tf-deep-actions-Monthly"]');
+      if (!container) return { ok: false, reason: 'missing container' };
+      const btns = Array.from(container.querySelectorAll('button')).map((b) => ({
+        text: b.textContent?.trim(),
+        rect: b.getBoundingClientRect(),
+      }));
+      const docOverflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      if (btns.length !== 3) return { ok: false, reason: `expected 3 buttons, got ${btns.length}` };
+      const baseTop = btns[0].rect.top;
+      const allSameRow = btns.every((b) => Math.abs(b.rect.top - baseTop) <= 4 && b.rect.right <= window.innerWidth);
+      return {
+        ok: !docOverflow && allSameRow,
+        docOverflow,
+        btns: btns.map((b) => ({
+          text: b.text,
+          top: Math.round(b.rect.top),
+          left: Math.round(b.rect.left),
+          right: Math.round(b.rect.right),
+        })),
+      };
+    });
+    assert(
+      singleRowActionsCheck.ok,
+      `Save Deep Analysis | Cancel | Collapse fit on ONE row at 360px without horizontal overflow: ${JSON.stringify(singleRowActionsCheck)}`
+    );
+
+    await auditPage.locator('[data-testid="tf-deep-actions-Monthly"]').scrollIntoViewIfNeeded();
+    await auditPage.waitForTimeout(150);
+    await auditPage.screenshot({
+      path: path.join(artifactShotDir, 'e2e_audit_compact_deep_360.png'),
+      fullPage: false,
+    });
+
+    await auditPage.close();
+    await auditCtx.close();
 
     assert(
       pageErrors.length === 0,

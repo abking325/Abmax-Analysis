@@ -484,6 +484,8 @@ export interface DeepLevelEntry {
   id: string;
   level: string;
   note?: string;
+  sourceTimeframe?: TimeframeId;
+  sourceLevelId?: string;
 }
 
 export interface TimeframeData {
@@ -746,7 +748,99 @@ export const MAJOR_LIQUIDITY_ITEMS = [
   'Sell-side Liquidity',
 ] as const;
 
-export type MajorLiquidityItem = typeof MAJOR_LIQUIDITY_ITEMS[number];
+export type MajorLiquidityItem = typeof MAJOR_LIQUIDITY_ITEMS[number] | (string & {});
+
+export interface MajorLiquidityOptionItem {
+  id: string;
+  label: string;
+  enabled: boolean;
+  isPreset: boolean;
+  defaultLabel?: string;
+}
+
+export interface MajorLiquidityConfig {
+  items: MajorLiquidityOptionItem[];
+  updatedAt?: number;
+}
+
+export function createPresetMajorLiquidityOptionId(presetLabel: string): string {
+  return `preset_${presetLabel.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')}`;
+}
+
+export function createDefaultMajorLiquidityConfig(): MajorLiquidityConfig {
+  return {
+    items: MAJOR_LIQUIDITY_ITEMS.map((label) => ({
+      id: createPresetMajorLiquidityOptionId(label),
+      label,
+      enabled: true,
+      isPreset: true,
+      defaultLabel: label,
+    })),
+  };
+}
+
+export function normalizeMajorLiquidityConfig(
+  raw?: Partial<MajorLiquidityConfig> | null
+): MajorLiquidityConfig {
+  const incoming = Array.isArray(raw?.items) ? raw.items : [];
+  const defaultMap = new Map(
+    MAJOR_LIQUIDITY_ITEMS.map((label) => [createPresetMajorLiquidityOptionId(label), label])
+  );
+  const byId = new Map<string, MajorLiquidityOptionItem>();
+  const seenLabels = new Set<string>();
+
+  for (const presetLabel of MAJOR_LIQUIDITY_ITEMS) {
+    const id = createPresetMajorLiquidityOptionId(presetLabel);
+    const match = incoming.find(
+      (it) =>
+        it &&
+        (it.id === id ||
+          (it.isPreset && (it.defaultLabel === presetLabel || it.label === presetLabel)))
+    );
+    const cleanLabel =
+      typeof match?.label === 'string' && match.label.trim()
+        ? match.label.trim().slice(0, 60)
+        : presetLabel;
+    byId.set(id, {
+      id,
+      label: cleanLabel,
+      enabled: match ? match.enabled !== false : true,
+      isPreset: true,
+      defaultLabel: presetLabel,
+    });
+    seenLabels.add(cleanLabel.toLowerCase());
+  }
+
+  for (const item of incoming) {
+    if (!item || typeof item.label !== 'string') continue;
+    const cleanLabel = item.label.trim().slice(0, 60);
+    if (!cleanLabel) continue;
+    const id =
+      typeof item.id === 'string' && item.id.trim()
+        ? item.id.trim()
+        : `liq_opt_${cleanLabel.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')}`;
+    if (defaultMap.has(id) || byId.has(id) || item.isPreset) continue;
+    if (seenLabels.has(cleanLabel.toLowerCase())) continue;
+    seenLabels.add(cleanLabel.toLowerCase());
+    byId.set(id, {
+      id,
+      label: cleanLabel,
+      enabled: item.enabled !== false,
+      isPreset: false,
+    });
+  }
+
+  return {
+    items: Array.from(byId.values()),
+    updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : undefined,
+  };
+}
+
+export function getEnabledMajorLiquidityOptions(
+  config?: MajorLiquidityConfig | null
+): MajorLiquidityOptionItem[] {
+  return normalizeMajorLiquidityConfig(config).items.filter((it) => it.enabled);
+}
 
 export interface StrategySnapshot {
   id?: string;
@@ -819,6 +913,8 @@ export interface PlannedScenario {
   executionStatus?: ScenarioExecution;
   strategy: string; // Strategy Used (display name or free-text custom strategy)
   strategyId?: string; // Optional linked TradingStrategy ID
+  strategySourceType?: 'saved_strategy' | 'retail_analysis' | 'custom';
+  retailStrategyId?: string; // Optional linked RetailStrategyEntry ID from the current analysis
   strategySnapshot?: StrategySnapshot; // Immutable snapshot captured when selected
   direction: 'Buy' | 'Sell' | '';
   description: string; // Scenario Description
@@ -2345,6 +2441,8 @@ export interface AppFeaturePreferences {
   showAutoManualBiasControls: boolean;
   showStructureFocus: boolean;
   openStructureFocusByDefault: boolean;
+  showAnalysisExplanations: boolean;
+  majorLiquidityConfig?: MajorLiquidityConfig;
   calendarShowAnalysisCount: boolean;
   calendarShowTradeCount: boolean;
   calendarShowScenarioCount: boolean;
@@ -2380,6 +2478,8 @@ export function createDefaultAppFeaturePreferences(): AppFeaturePreferences {
     showAutoManualBiasControls: true,
     showStructureFocus: true,
     openStructureFocusByDefault: false,
+    showAnalysisExplanations: false,
+    majorLiquidityConfig: createDefaultMajorLiquidityConfig(),
     calendarShowAnalysisCount: true,
     calendarShowTradeCount: true,
     calendarShowScenarioCount: false,
@@ -2431,6 +2531,8 @@ export function normalizeAppFeaturePreferences(
     showAutoManualBiasControls: raw?.showAutoManualBiasControls !== false,
     showStructureFocus: raw?.showStructureFocus !== false,
     openStructureFocusByDefault: raw?.openStructureFocusByDefault === true,
+    showAnalysisExplanations: raw?.showAnalysisExplanations === true,
+    majorLiquidityConfig: normalizeMajorLiquidityConfig(raw?.majorLiquidityConfig),
     calendarShowAnalysisCount: raw?.calendarShowAnalysisCount !== false,
     calendarShowTradeCount: raw?.calendarShowTradeCount !== false,
     calendarShowScenarioCount: raw?.calendarShowScenarioCount === true,

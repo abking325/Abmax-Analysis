@@ -31,12 +31,27 @@ export interface UnfinishedSupplyDemandDraft {
   editDemand: string;
 }
 
-export interface UnfinishedTfLevelDraft {
-  isAdding: boolean;
-  timeframe: TimeframeId;
-  type: string;
+export interface UnfinishedTfLevelEntryDraft {
   price: string;
-  notes: string;
+  note?: string;
+  targetTimeframes?: TimeframeId[];
+}
+
+export interface UnfinishedTfLevelDraft {
+  addDraftsByKey?: Record<string, UnfinishedTfLevelEntryDraft>;
+  editDraftsByKey?: Record<string, Record<string, UnfinishedTfLevelEntryDraft>>;
+  // Legacy v1 fields preserved for safe migration of existing localStorage drafts
+  addingLevelKey?: string | null;
+  newLevelPrice?: string;
+  newLevelNote?: string;
+  editingLevelId?: string | null;
+  editLevelPrice?: string;
+  editLevelNote?: string;
+  isAdding?: boolean;
+  timeframe?: TimeframeId;
+  type?: string;
+  price?: string;
+  notes?: string;
 }
 
 export interface UnfinishedTradeModalDraft {

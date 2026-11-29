@@ -1379,113 +1379,119 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   </div>
                 </div>
 
-                {/* Consistent 7-column Weekday Header */}
-                <div className="grid grid-cols-7 gap-1 text-center text-[10px] sm:text-[11px] font-bold uppercase text-app-secondary border-b border-app/60 pb-1">
-                  {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
-                    <div key={d} className="py-1 tracking-wide">
-                      <span className="sm:hidden">{d.slice(0, 3)}</span>
-                      <span className="hidden sm:inline">{d}</span>
-                    </div>
-                  ))}
-                </div>
+                {/* Vertical Scrollable Agenda Calendar List (Light & Dark parity, zero heatmap shading) */}
+                <div
+                  data-testid="calendar-agenda-list"
+                  className="max-h-[540px] overflow-y-auto pr-0.5 space-y-2"
+                >
+                  {calendarCells
+                    .filter((c) => calendarGranularity === 'week' || c.inCurrentPeriod)
+                    .map(({ dateKey }) => {
+                      const counts = calendarMetricsByDate.get(dateKey) || {
+                        dateKey,
+                        analysisCount: 0,
+                        tradeCount: 0,
+                        scenarioCount: 0,
+                      };
+                      const isSelected = selectedCalendarDate === dateKey;
+                      const isToday = todayInTz === dateKey;
+                      const hasFinalReview = dailyReviewsByDate.has(dateKey);
+                      const hasDraftReview = !hasFinalReview && dailyDraftsByDate.has(dateKey);
+                      const readable = formatReadableAnalysisDate(dateKey);
 
-                {/* Neutral Calendar Cells (Light & Dark parity, zero heatmap shading) */}
-                <div className="grid grid-cols-7 gap-1 sm:gap-1.5">
-                  {calendarCells.map(({ dateKey, inCurrentPeriod }) => {
-                    const counts = calendarMetricsByDate.get(dateKey) || {
-                      dateKey,
-                      analysisCount: 0,
-                      tradeCount: 0,
-                      scenarioCount: 0,
-                    };
-                    const isSelected = selectedCalendarDate === dateKey;
-                    const isToday = todayInTz === dateKey;
-                    const hasFinalReview = dailyReviewsByDate.has(dateKey);
-                    const hasDraftReview = !hasFinalReview && dailyDraftsByDate.has(dateKey);
-                    const dayNum = Number(dateKey.slice(8, 10));
+                      const showAnalysisLine =
+                        featurePreferences.calendarShowAnalysisCount &&
+                        (counts.analysisCount > 0 || featurePreferences.calendarShowEmptyDayLabels);
+                      const showTradeLine =
+                        featurePreferences.calendarShowTradeCount &&
+                        (counts.tradeCount > 0 || featurePreferences.calendarShowEmptyDayLabels);
+                      const showScenarioLine =
+                        featurePreferences.calendarShowScenarioCount &&
+                        (counts.scenarioCount > 0 || featurePreferences.calendarShowEmptyDayLabels);
+                      const showReviewBadge =
+                        featurePreferences.calendarShowReviewIndicator &&
+                        (hasFinalReview || hasDraftReview);
 
-                    const showAnalysisLine =
-                      featurePreferences.calendarShowAnalysisCount &&
-                      (counts.analysisCount > 0 || featurePreferences.calendarShowEmptyDayLabels);
-                    const showTradeLine =
-                      featurePreferences.calendarShowTradeCount &&
-                      (counts.tradeCount > 0 || featurePreferences.calendarShowEmptyDayLabels);
-                    const showScenarioLine =
-                      featurePreferences.calendarShowScenarioCount &&
-                      (counts.scenarioCount > 0 || featurePreferences.calendarShowEmptyDayLabels);
-                    const showReviewBadge =
-                      featurePreferences.calendarShowReviewIndicator &&
-                      (hasFinalReview || hasDraftReview);
+                      const hasActivity =
+                        counts.analysisCount > 0 || counts.tradeCount > 0 || counts.scenarioCount > 0;
 
-                    return (
-                      <button
-                        key={dateKey}
-                        data-testid={`calendar-cell-${dateKey}`}
-                        type="button"
-                        onClick={() => handleOpenDayDetailPage(dateKey)}
-                        aria-label={`${dateKey}: ${formatGrammarCount(counts.analysisCount, 'analysis', 'analyses')}, ${formatGrammarCount(counts.tradeCount, 'trade', 'trades')}`}
-                        className={`min-h-[68px] sm:min-h-[86px] p-1.5 sm:p-2 rounded-lg border text-left flex flex-col justify-between transition-colors cursor-pointer overflow-hidden ${
-                          isSelected
-                            ? 'border-emerald-600 bg-app-secondary ring-2 ring-emerald-500/70'
-                            : isToday
-                            ? 'border-emerald-500/60 bg-app-main'
-                            : inCurrentPeriod
-                            ? 'border-app bg-app-main hover:bg-app-field/60'
-                            : 'border-app/40 bg-app-secondary/20 opacity-55 hover:opacity-85'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1 w-full">
-                          <span
-                            className={`text-[11px] sm:text-xs font-mono font-bold tabular-nums inline-flex items-center justify-center ${
-                              isToday
-                                ? 'w-5 h-5 rounded-full bg-emerald-theme text-white'
-                                : 'text-app-main'
-                            }`}
-                          >
-                            {dayNum}
-                          </span>
-                          {showReviewBadge && (
-                            <span
-                              className={`text-[9px] font-bold px-1 py-0.5 rounded border ${
-                                hasFinalReview
-                                  ? 'bg-emerald-pale text-emerald-theme border-emerald-500/40'
-                                  : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-400/50'
-                              }`}
-                            >
-                              {hasFinalReview ? 'Reviewed' : 'Draft'}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="mt-1 space-y-0.5 text-[9px] sm:text-[10px] leading-tight text-app-secondary font-medium tabular-nums">
-                          {showAnalysisLine && (
-                            <div
-                              data-testid="calendar-cell-analysis-count"
-                              className={counts.analysisCount > 0 ? 'text-app-main font-semibold truncate' : 'opacity-70 truncate'}
-                            >
-                              {formatGrammarCount(counts.analysisCount, 'analysis', 'analyses')}
+                      return (
+                        <button
+                          key={dateKey}
+                          data-testid={`calendar-cell-${dateKey}`}
+                          type="button"
+                          onClick={() => handleOpenDayDetailPage(dateKey)}
+                          aria-label={`${dateKey}: ${formatGrammarCount(counts.analysisCount, 'analysis', 'analyses')}, ${formatGrammarCount(counts.tradeCount, 'trade', 'trades')}`}
+                          className={`w-full p-3 rounded-lg border text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'border-emerald-600 bg-app-secondary ring-2 ring-emerald-500/70'
+                              : isToday
+                              ? 'border-emerald-500/60 bg-app-main'
+                              : hasActivity
+                              ? 'border-app bg-app-main hover:bg-app-field/60'
+                              : 'border-app/60 bg-app-secondary/20 hover:bg-app-field/40'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs sm:text-sm font-semibold text-app-main">
+                                {readable.primary || dateKey}
+                              </span>
+                              {readable.secondary && (
+                                <span className="text-[11px] font-mono text-app-secondary">
+                                  {readable.secondary}
+                                </span>
+                              )}
+                              {isToday && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-theme text-white">
+                                  Today
+                                </span>
+                              )}
+                              {showReviewBadge && (
+                                <span
+                                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                    hasFinalReview
+                                      ? 'bg-emerald-pale text-emerald-theme border-emerald-500/40'
+                                      : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-400/50'
+                                  }`}
+                                >
+                                  {hasFinalReview ? 'Reviewed' : 'Draft'}
+                                </span>
+                              )}
                             </div>
-                          )}
-                          {showTradeLine && (
-                            <div
-                              data-testid="calendar-cell-trade-count"
-                              className={counts.tradeCount > 0 ? 'text-emerald-theme font-semibold truncate' : 'opacity-70 truncate'}
-                            >
-                              {formatGrammarCount(counts.tradeCount, 'trade', 'trades')}
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-app-secondary font-medium tabular-nums">
+                              {showAnalysisLine && (
+                                <span
+                                  data-testid="calendar-cell-analysis-count"
+                                  className={counts.analysisCount > 0 ? 'text-app-main font-semibold' : 'opacity-70'}
+                                >
+                                  {formatGrammarCount(counts.analysisCount, 'analysis', 'analyses')}
+                                </span>
+                              )}
+                              {showTradeLine && (
+                                <span
+                                  data-testid="calendar-cell-trade-count"
+                                  className={counts.tradeCount > 0 ? 'text-emerald-theme font-semibold' : 'opacity-70'}
+                                >
+                                  {formatGrammarCount(counts.tradeCount, 'trade', 'trades')}
+                                </span>
+                              )}
+                              {showScenarioLine && (
+                                <span
+                                  data-testid="calendar-cell-scenario-count"
+                                  className={counts.scenarioCount > 0 ? 'text-app-main' : 'opacity-70'}
+                                >
+                                  {formatGrammarCount(counts.scenarioCount, 'scenario', 'scenarios')}
+                                </span>
+                              )}
                             </div>
-                          )}
-                          {showScenarioLine && (
-                            <div
-                              data-testid="calendar-cell-scenario-count"
-                              className={counts.scenarioCount > 0 ? 'text-app-main truncate' : 'opacity-70 truncate'}
-                            >
-                              {formatGrammarCount(counts.scenarioCount, 'scenario', 'scenarios')}
-                            </div>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
+                          </div>
+
+                          <ChevronRight className="w-4 h-4 text-app-secondary shrink-0" />
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
             )

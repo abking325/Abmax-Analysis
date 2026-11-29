@@ -11,8 +11,10 @@ import {
   ArrowLeft,
   Cpu,
   EyeOff,
+  Image as ImageIcon,
 } from 'lucide-react';
 import {
+  ALL_TIMEFRAME_ORDER,
   AnalysisData,
   ImportProfileType as ImportProfile,
   InstrumentsConfig,
@@ -24,6 +26,7 @@ import {
   DocumentImportProposal,
   ExternalMultimodalStatus,
   ImportConflictMode,
+  ImportImageTarget,
   ImportSelectionConfig,
   ImportUndoRecord,
   ProposedMetadataFields,
@@ -38,7 +41,7 @@ import {
   parseExtractedTextToProposal,
   validateImportFile,
 } from '../services/documentImport';
-import { findImportBatchByFingerprint, saveImportBatch } from '../services/db';
+import { findImportBatchByFingerprint, saveImage, saveImportBatch } from '../services/db';
 import { registerBackHandler } from '../utils/backNavigation';
 
 type WizardStep = 'select' | 'extracting' | 'preview' | 'conflicts' | 'review' | 'done';
@@ -242,6 +245,9 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
       const builtProposal = parseExtractedTextToProposal({
         rawText: extracted.rawText,
         pageTexts: extracted.pageTexts,
+        orderedLines: extracted.orderedLines,
+        extractedImages: extracted.extractedImages,
+        embeddedSchema: extracted.embeddedSchema,
         pageCount: extracted.pageCount,
         extractionMethod: extracted.extractionMethod,
         profile,
@@ -291,12 +297,27 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
         );
       }
 
+      const assignedImageIds: Record<string, string> = {};
+      for (const img of proposal.extractedImages || []) {
+        const target = selection.imageAssignments?.[img.tempId];
+        if (!target || target.kind === 'none') continue;
+        if (target.kind === 'timeframe' || target.kind === 'retail') {
+          assignedImageIds[img.tempId] = await saveImage(
+            img.dataUrl,
+            img.suggestedLabel || `imported_page_${img.pageRef}.jpg`
+          );
+        } else if (target.kind === 'scenario') {
+          assignedImageIds[img.tempId] = `img_${Date.now()}_${img.tempId}`;
+        }
+      }
+
       const { nextDraft, undoRecord, appliedFieldKeys, skippedSections, hiddenAppliedCount } =
         applyImportProposalToDraft(
           currentDraft,
           proposal,
           selection,
-          visibilityConfig ?? currentDraft.visibilityConfig
+          visibilityConfig ?? currentDraft.visibilityConfig,
+          assignedImageIds
         );
 
       const provenance = buildImportBatchProvenance({
@@ -685,6 +706,41 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
                 ))}
               </div>
 
+              {/* Extracted Chart Images preview */}
+              {proposal.extractedImages && proposal.extractedImages.length > 0 && (
+                <div
+                  data-testid="import-preview-images"
+                  className="p-3 rounded-lg border border-app bg-app-secondary/40 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-bold text-app-main">
+                      <ImageIcon className="w-3.5 h-3.5 text-emerald-theme" />
+                      <span>Extracted Chart Images ({proposal.extractedImages.length})</span>
+                    </div>
+                    <span className="text-[11px] text-app-secondary">
+                      Not auto-attached — assign manually in next step
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {proposal.extractedImages.map((img) => (
+                      <div
+                        key={img.tempId}
+                        className="p-1.5 rounded border border-app bg-app-main space-y-1"
+                      >
+                        <img
+                          src={img.dataUrl}
+                          alt={img.suggestedLabel || `Extracted page ${img.pageRef}`}
+                          className="w-20 h-14 object-cover rounded"
+                        />
+                        <div className="text-[10px] text-app-secondary text-center">
+                          Page {img.pageRef}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Unmapped Source Notes */}
               {proposal.unmappedNotes.length > 0 && (
                 <div className="p-3 rounded-lg border border-app bg-app-field space-y-1.5">
@@ -923,6 +979,152 @@ export const DocumentImportModal: React.FC<DocumentImportModalProps> = ({
                       <option value="add">Add selected observations</option>
                       <option value="skip">Skip section</option>
                     </select>
+                  </div>
+                </div>
+              )}
+
+              {/* Extracted Images manual target assignment (never auto-assigned) */}
+              {proposal.extractedImages && proposal.extractedImages.length > 0 && (
+                <div
+                  data-testid="import-extracted-images-section"
+                  className="p-3 rounded-lg border border-app bg-app-secondary/40 space-y-2.5"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5 font-bold text-app-main">
+                      <ImageIcon className="w-3.5 h-3.5 text-emerald-theme" />
+                      <span>Extracted Chart Images ({proposal.extractedImages.length}) — Manual Assignment</span>
+                    </div>
+                    <p className="text-[11px] text-app-secondary">
+                      Extracted PDF images stay skipped by default. Choose a target section only where you want an image attached.
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    {proposal.extractedImages.map((img) => {
+                      const currentTarget: ImportImageTarget =
+                        selection.imageAssignments?.[img.tempId] || { kind: 'none' };
+                      const encodedVal =
+                        currentTarget.kind === 'timeframe'
+                          ? `tf::${currentTarget.timeframe}`
+                          : currentTarget.kind === 'scenario'
+                          ? `scn::${currentTarget.scenarioTempIdOrId}`
+                          : currentTarget.kind === 'retail'
+                          ? `rs::${currentTarget.retailTempId}`
+                          : 'none';
+
+                      const activeScenarioTargets: Array<{ key: string; label: string }> = [];
+                      proposal.scenarios.forEach((sc) => {
+                        const res = selection.scenarioResolutions[sc.tempId];
+                        if (res && res.include && res.action !== 'skip') {
+                          activeScenarioTargets.push({
+                            key: sc.tempId,
+                            label: `${sc.label}${sc.direction ? ` (${sc.direction})` : ''} [Imported]`,
+                          });
+                        }
+                      });
+                      (currentDraft.scenarios || []).forEach((ex) => {
+                        const beingUpdated = proposal.scenarios.some((sc) => {
+                          const res = selection.scenarioResolutions[sc.tempId];
+                          return res?.action === 'update_existing' && res.targetScenarioId === ex.id;
+                        });
+                        if (!beingUpdated) {
+                          activeScenarioTargets.push({
+                            key: ex.id,
+                            label: `${ex.label}${ex.direction ? ` (${ex.direction})` : ''} [Existing]`,
+                          });
+                        }
+                      });
+
+                      const activeRetailTargets: Array<{ key: string; label: string }> = [];
+                      if (selection.retailStrategyMode === 'add') {
+                        const selRs = new Set(selection.selectedRetailTempIds);
+                        proposal.retailStrategies.forEach((rs) => {
+                          if (selRs.has(rs.tempId)) {
+                            activeRetailTargets.push({
+                              key: rs.tempId,
+                              label: `${rs.title} (${getTimeframeDisplayLabel(rs.timeframe)}) [Imported]`,
+                            });
+                          }
+                        });
+                      }
+                      (currentDraft.retailStrategies || []).forEach((rs) => {
+                        activeRetailTargets.push({
+                          key: rs.id,
+                          label: `${rs.title} (${getTimeframeDisplayLabel(rs.timeframe)}) [Existing]`,
+                        });
+                      });
+
+                      return (
+                        <div
+                          key={img.tempId}
+                          className="p-2.5 rounded bg-app-main border border-app flex flex-col sm:flex-row sm:items-center gap-2.5"
+                        >
+                          <img
+                            src={img.dataUrl}
+                            alt={img.suggestedLabel || `Page ${img.pageRef}`}
+                            className="w-24 h-16 object-cover rounded border border-app shrink-0"
+                          />
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <div className="text-[11px] font-semibold text-app-main">
+                              {img.suggestedLabel || `Extracted Image (Page ${img.pageRef})`}
+                            </div>
+                            <div className="text-[10px] text-app-secondary">
+                              Page {img.pageRef}
+                              {img.width > 0 && img.height > 0 ? ` • ${img.width}×${img.height}px` : ''}
+                            </div>
+                            <select
+                              aria-label={`Assign extracted image from page ${img.pageRef}`}
+                              value={encodedVal}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                let nextTarget: ImportImageTarget = { kind: 'none' };
+                                if (val.startsWith('tf::')) {
+                                  nextTarget = { kind: 'timeframe', timeframe: val.slice(4) as TimeframeId };
+                                } else if (val.startsWith('scn::')) {
+                                  nextTarget = { kind: 'scenario', scenarioTempIdOrId: val.slice(5) };
+                                } else if (val.startsWith('rs::')) {
+                                  nextTarget = { kind: 'retail', retailTempId: val.slice(4) };
+                                }
+                                setSelection({
+                                  ...selection,
+                                  imageAssignments: {
+                                    ...(selection.imageAssignments || {}),
+                                    [img.tempId]: nextTarget,
+                                  },
+                                });
+                              }}
+                              className="w-full px-2.5 py-1 text-xs bg-app-field border border-app rounded text-app-main cursor-pointer"
+                            >
+                              <option value="none">Do not attach (skip)</option>
+                              <optgroup label="Timeframe Charts">
+                                {ALL_TIMEFRAME_ORDER.map((tf) => (
+                                  <option key={tf} value={`tf::${tf}`}>
+                                    {getTimeframeDisplayLabel(tf)} Chart
+                                  </option>
+                                ))}
+                              </optgroup>
+                              {activeScenarioTargets.length > 0 && (
+                                <optgroup label="Planned Scenarios">
+                                  {activeScenarioTargets.map((sc) => (
+                                    <option key={sc.key} value={`scn::${sc.key}`}>
+                                      {sc.label}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              {activeRetailTargets.length > 0 && (
+                                <optgroup label="Retail Setups">
+                                  {activeRetailTargets.map((rs) => (
+                                    <option key={rs.key} value={`rs::${rs.key}`}>
+                                      {rs.label}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                            </select>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

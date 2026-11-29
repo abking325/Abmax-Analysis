@@ -42,6 +42,7 @@ interface StructureTrackerProps {
   onConfirmCHoCH?: (event: StructureEvent, newFractalDir: FractalDirection, newFractalLevel: string) => void;
   onEditCHoCH?: (eventId: string, updatedFields: { brokenLevel: string; high: string; low: string }) => void;
   onDeleteCHoCH?: (eventId: string) => void;
+  showExplanations?: boolean;
 }
 
 export const StructureTracker: React.FC<StructureTrackerProps> = ({
@@ -59,6 +60,7 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
   fractalLevel = '',
   onConfirmCHoCH,
   onEditCHoCH,
+  showExplanations = false,
   onDeleteCHoCH,
 }) => {
   const normalizedState = normalizeStructureDirectionAndConfirmation(direction, confirmation);
@@ -489,11 +491,13 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
             </div>
           )}
         </div>
-        <div className="text-[10px] text-app-secondary font-normal">
-          {label === 'SWING'
-            ? 'BOS = Swing continuation · MSS = candle-close reversal (user-recorded)'
-            : 'iBOS = Internal continuation · MSS = candle-close shift · CHoCH (user-recorded)'}
-        </div>
+        {showExplanations && (
+          <div className="text-[10px] text-app-secondary font-normal">
+            {label === 'SWING'
+              ? 'BOS = Swing continuation · MSS = candle-close reversal (user-recorded)'
+              : 'iBOS = Internal continuation · MSS = candle-close shift · CHoCH (user-recorded)'}
+          </div>
+        )}
       </div>
 
       {/* Direction Choices, Confirmation Choices & Action Buttons */}
@@ -519,7 +523,7 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
                       history,
                     })
                   }
-                  className={`py-1.5 px-1.5 min-h-[36px] text-xs rounded border transition-colors text-center truncate cursor-pointer ${
+                  className={`py-1.5 px-1 sm:px-1.5 min-h-[36px] text-[11px] sm:text-xs rounded border transition-colors text-center truncate cursor-pointer ${
                     isSelected
                       ? dir === 'Bullish'
                         ? 'bg-emerald-pale text-bullish border-emerald-500 font-semibold'
@@ -536,8 +540,8 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 flex-1 min-w-[175px]">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
+          <div className="flex items-center gap-1.5 flex-1 min-w-0">
             <span className="text-[11px] font-medium text-app-secondary shrink-0">
               Status:
             </span>
@@ -558,7 +562,7 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
                         history,
                       })
                     }
-                    className={`py-1 px-2 min-h-[34px] text-[11px] rounded border transition-colors text-center truncate cursor-pointer ${
+                    className={`py-1 px-1.5 sm:px-2 min-h-[34px] text-[11px] rounded border transition-colors text-center truncate cursor-pointer ${
                       isSelected
                         ? conf === 'Confirmed'
                           ? 'bg-emerald-pale text-bullish border-emerald-500 font-semibold'
@@ -575,32 +579,32 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
 
           {/* Action Buttons: + BOS, + MSS (Controlled by showTrackingControls toggle) */}
           {showTrackingControls && (
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-1 shrink-0 flex-wrap">
               <button
                 type="button"
                 onClick={handleOpenBOS}
-                className={`px-2 py-1 min-h-[34px] text-xs font-semibold rounded border transition-colors cursor-pointer flex items-center gap-1 ${
+                className={`px-1.5 sm:px-2 py-1 min-h-[34px] text-[11px] sm:text-xs font-semibold rounded border transition-colors cursor-pointer flex items-center gap-0.5 sm:gap-1 ${
                   activeAction === 'bos'
                     ? 'bg-emerald-theme text-white border-emerald-600 shadow-2xs'
                     : 'bg-app-field border-app text-app-main hover:bg-emerald-50 dark:hover:bg-emerald-950/30 hover:border-emerald-500'
                 }`}
                 title={label === 'SWING' ? 'Record Break of Structure (BOS)' : 'Record Internal Break of Structure (iBOS)'}
               >
-                <Plus className="w-3 h-3" />
+                <Plus className="w-3 h-3 shrink-0" />
                 <span>{label === 'SWING' ? 'BOS' : 'iBOS'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={handleOpenMSS}
-                className={`px-2 py-1 min-h-[34px] text-xs font-semibold rounded border transition-colors cursor-pointer flex items-center gap-1 ${
+                className={`px-1.5 sm:px-2 py-1 min-h-[34px] text-[11px] sm:text-xs font-semibold rounded border transition-colors cursor-pointer flex items-center gap-0.5 sm:gap-1 ${
                   activeAction === 'mss'
                     ? 'bg-purple-600 text-white border-purple-700 shadow-2xs'
                     : 'bg-app-field border-app text-app-main hover:bg-purple-50 dark:hover:bg-purple-950/30 hover:border-purple-500'
                 }`}
                 title="Record Market Structure Shift (MSS)"
               >
-                <Plus className="w-3 h-3" />
+                <Plus className="w-3 h-3 shrink-0" />
                 <span>MSS</span>
               </button>
 
@@ -608,14 +612,14 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
                 <button
                   type="button"
                   onClick={handleOpenCHoCH}
-                  className={`px-2 py-1 min-h-[34px] text-xs font-semibold rounded border transition-colors cursor-pointer flex items-center gap-1 ${
+                  className={`px-1.5 sm:px-2 py-1 min-h-[34px] text-[11px] sm:text-xs font-semibold rounded border transition-colors cursor-pointer flex items-center gap-0.5 sm:gap-1 ${
                     activeAction === 'choch'
                       ? 'bg-amber-600 text-white border-amber-700 shadow-2xs'
                       : 'bg-app-field border-app text-app-main hover:bg-amber-50 dark:hover:bg-amber-950/30 hover:border-amber-500'
                   }`}
                   title="CHoCH — Change of Character (Fractal Shift)"
                 >
-                  <Plus className="w-3 h-3" />
+                  <Plus className="w-3 h-3 shrink-0" />
                   <span>CHoCH</span>
                 </button>
               )}
@@ -940,10 +944,13 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
         </div>
       )}
 
-      {/* Compact 3-Column Inputs: High, Low, BOS At */}
-      <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
-        <div>
-          <label className="block text-[11px] font-medium text-app-secondary mb-1 truncate" title={`${label === 'SWING' ? 'Swing' : 'Internal'} High`}>
+      {/* Compact Same-Row Reference-Level Inputs: High, Low, BOS/iBOS At */}
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-2">
+          <label
+            className="w-[76px] shrink-0 text-[11px] font-medium text-app-secondary whitespace-nowrap truncate"
+            title={`${label === 'SWING' ? 'Swing' : 'Internal'} High`}
+          >
             {label === 'SWING' ? 'Swing High' : 'Internal High'}
           </label>
           <input
@@ -961,11 +968,14 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
               })
             }
             placeholder="e.g. 2685.50"
-            className="w-full px-2 py-1 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
+            className="flex-1 min-w-0 px-2 py-1 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
           />
         </div>
-        <div>
-          <label className="block text-[11px] font-medium text-app-secondary mb-1 truncate" title={`${label === 'SWING' ? 'Swing' : 'Internal'} Low`}>
+        <div className="flex items-center gap-2">
+          <label
+            className="w-[76px] shrink-0 text-[11px] font-medium text-app-secondary whitespace-nowrap truncate"
+            title={`${label === 'SWING' ? 'Swing' : 'Internal'} Low`}
+          >
             {label === 'SWING' ? 'Swing Low' : 'Internal Low'}
           </label>
           <input
@@ -983,11 +993,14 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
               })
             }
             placeholder="e.g. 2652.00"
-            className="w-full px-2 py-1 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
+            className="flex-1 min-w-0 px-2 py-1 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
           />
         </div>
-        <div>
-          <label className="block text-[11px] font-medium text-app-secondary mb-1 truncate" title={label === 'SWING' ? 'BOS At' : 'iBOS At'}>
+        <div className="flex items-center gap-2">
+          <label
+            className="w-[76px] shrink-0 text-[11px] font-medium text-app-secondary whitespace-nowrap truncate"
+            title={label === 'SWING' ? 'BOS At' : 'iBOS At'}
+          >
             {label === 'SWING' ? 'BOS At' : 'iBOS At'}
           </label>
           <input
@@ -1004,8 +1017,8 @@ export const StructureTracker: React.FC<StructureTrackerProps> = ({
                 history,
               })
             }
-            placeholder={label === 'SWING' ? 'Break level' : 'Break level'}
-            className="w-full px-2 py-1 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
+            placeholder="Break level"
+            className="flex-1 min-w-0 px-2 py-1 text-xs bg-app-field border border-app rounded text-app-main font-mono tabular-nums focus:outline-hidden focus:border-emerald-600 focus:bg-app-main"
           />
         </div>
       </div>

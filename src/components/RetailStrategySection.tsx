@@ -37,6 +37,7 @@ interface RetailStrategySectionProps {
   onChange: (updated: RetailStrategyEntry[]) => void;
   onViewImage?: (imageId: string, title: string) => void;
   userId?: string | null;
+  showExplanations?: boolean;
 }
 
 interface RetailDraftState {
@@ -128,6 +129,7 @@ export const RetailStrategySection: React.FC<RetailStrategySectionProps> = ({
   onChange,
   onViewImage,
   userId,
+  showExplanations = false,
 }) => {
   const defaultTf: TimeframeId = useMemo(() => {
     if (enabledTimeframes.includes('4H')) return '4H';
@@ -377,9 +379,11 @@ export const RetailStrategySection: React.FC<RetailStrategySectionProps> = ({
                 {entries.length}
               </span>
             </div>
-            <p className="text-[11px] text-app-secondary mt-0.5">
-              Optional chart pattern and indicator observations. All values remain user-recorded or blank.
-            </p>
+            {showExplanations && (
+              <p className="text-[11px] text-app-secondary mt-0.5">
+                Optional chart pattern and indicator observations. All values remain user-recorded or blank.
+              </p>
+            )}
           </div>
         </button>
 
